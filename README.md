@@ -33,7 +33,7 @@ pip install -e .
 
 Measured on **M4 Mac Mini(32gb RAM)**, DiffDock PyTorch CPU adn MPS implementation speeds vs DiffDock-MLX on pure MLX.
 
-![DiffDock Docking on Apple M4 (32 GB RAM): PyTorch (CPU) vs. PyTorch (MPS GPU) vs. MLX (Metal GPU)](assets/benchmark_mac.png)
+![DiffDock Docking on Apple M4 (32 GB RAM): PyTorch (CPU) vs. PyTorch (MPS GPU) vs. MLX (Metal GPU)](img/benchmark_mac.png)
 
 **End-to-end blind docking on M4 Mac Mini (`10 samples × 19 steps`, warm ESM-2 cache, `--no_vina_score`):**
 
