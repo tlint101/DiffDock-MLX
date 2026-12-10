@@ -1,0 +1,33 @@
+# Downloaded / converted model weights and inference outputs
+models/
+converted_models/
+workdir/
+results/
+benchmark_results/
+*.safetensors
+*.pt
+
+# Local secrets & environment files
+.env
+.env.*
+
+# Virtual environments
+.venv/
+
+# Python bytecode & packaging
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+
+# Test, linter & notebook caches/outputs
+scripts/
+.pytest_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+
+# IDE & OS metadata
+.idea/
+.vscode/
+.DS_Store
