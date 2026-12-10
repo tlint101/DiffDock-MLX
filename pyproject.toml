@@ -5,8 +5,10 @@ build-backend = "hatchling.build"
 [project]
 name = "diffdock-mlx"
 version = "0.1.0"
-description = "Pure-MLX inference port of DiffDock-L (v1.1.3) for Apple Silicon"
+description = "Implementation of DiffDock on MLX for Apple Silicon"
+readme = "README.md"
 license = { file = "LICENSE" }
+authors = [{ name = "Tony Eight Lin" }]
 requires-python = ">=3.11"
 dependencies = [
     "mlx>=0.31",
@@ -18,7 +20,9 @@ dependencies = [
     "pyyaml",
     "safetensors",
     "huggingface_hub",
-    "vina-metal>=0.1.1",
+    "tqdm",
+    "vina-metal>=0.2.0",
+    "posebusters>=0.6",
 ]
 
 [project.optional-dependencies]
@@ -29,6 +33,16 @@ test = [
 convert = [
     "torch>=2.2",
 ]
+tutorial = [
+    "ipykernel>=7.4.0",
+    "ipywidgets",
+    "pandas",
+]
+
+[project.urls]
+GitHub = "https://github.com/tlint101/DiffDock-MLX"
+Codeberg = "https://codeberg.org/tlint101/DiffDock-MLX"
+Models = "https://huggingface.co/Tlint101/DiffDock-MLX"
 
 [project.scripts]
 diffdock-mlx = "diffdock_mlx.cli:main"
