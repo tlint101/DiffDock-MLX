@@ -33,7 +33,7 @@ pip install -e .
 
 Measured on **M4 Mac Mini(32gb RAM)**, DiffDock PyTorch CPU adn MPS implementation speeds vs DiffDock-MLX on pure MLX.
 
-![DiffDock Docking on Apple M4 (32 GB RAM): PyTorch (CPU) vs. PyTorch (MPS GPU) vs. MLX (Metal GPU)](img/benchmark.png)
+![DiffDock Docking on Apple M4 (32 GB RAM): PyTorch (CPU) vs. PyTorch (MPS GPU) vs. MLX (Metal GPU)](https://raw.githubusercontent.com/tlint101/DiffDock-MLX/main/img/benchmark.png)
 *Left: Blind docking speed on Apple M4 (10 poses for one molecule). Right: Confidence parity for top confidence pose across 298 random molecules docked to 6moa. Teh shaded band highlights variance between two random seeds (n = 50).*
 
 **Blind docking on M4 Mac Mini (`10 poses × 19 steps`, `batch_size=10`, warm ESM-2 cache, `--vina_score false`):**
