@@ -10,7 +10,7 @@ if TYPE_CHECKING:
     from diffdock_mlx.cli import DiffDock, dock_batch, dock_complex
     from diffdock_mlx.io.sdf import pose_filter
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 __all__ = [
     "DiffDock",
     "InferenceConfig",
