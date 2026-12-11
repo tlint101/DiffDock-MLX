@@ -1,9 +1,13 @@
 # DiffDock-MLX
 
-An implementation of [DiffDock-L](https://github.com/tlint101/DiffDock-MLX.git) for Apple Silicon Metal GPUs. 
+[![PyPI](https://img.shields.io/pypi/v/diffdock-mlx?label=diffdock-mlx)](https://pypi.org/project/diffdock-mlx/)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/downloads/)
+[![MLX](https://img.shields.io/badge/MLX-0.31.0+-black?logo=apple&labelColor=gray)](https://github.com/ml-explore/mlx)
+
+An implementation of [DiffDock-L](https://github.com/gcorso/DiffDock) blind and [RLDiff](https://github.com/oxpig/RLDiff) / [DiffDock-Pocket](https://github.com/plainerman/diffdock-pocket) pocket-targeted docking for Apple Silicon Metal GPUs.
 
 ## Highlights
-Generate a blind docking and in-place rescoring of output docking poses. 
+Generate blind or pocket-targeted docking and in-place rescoring of output docking poses.
 -  [MLX](https://github.com/ml-explore/mlx) + [e3nn-mlx](https://github.com/lamalab-org/e3nn_mlx) + [vina-metal](https://github.com/tlint101/VinaMetal) + [RDKit](https://github.com/rdkit/rdkit) + [SciPy](https://github.com/scipy/scipy) + [Biopython](https://github.com/biopython/biopython) + [PoseBusters](https://github.com/maabuu/posebusters).
 
 Docking poses in DiffDock-MLX are assessed by using [VinaMetal](https://github.com/tlint101/VinaMetal.git) to generate an in-place score and [PoseBusters]([PoseBusters](https://github.com/maabuu/posebusters)) for pose assessment. 
@@ -77,6 +81,8 @@ Screen multiple ligands against a shared receptor (or per-row receptors) using a
 | `name` | Yes | Unique molecule identifier (single safe name, no `/` or `..`). |
 | `smiles` | Yes | SMILES string, or path to a `.sdf`, `.mol2`, `.pdb`, or `.pdbqt` file. |
 | `protein_path` | Optional | Per-row receptor `.pdb` override (omit when passing a shared `--protein_path`). |
+| `ref_ligand` | Optional | Per-row 3D reference ligand override for `--type pocket` (omit when passing a shared `--ref_ligand`). |
+| `pocket_center_x`, `pocket_center_y`, `pocket_center_z` | Optional | Explicit 3D pocket center XYZ fallback for `--type pocket` when no `ref_ligand` is provided. |
 | *(extra columns)* | Optional | Any additional user columns (e.g., `catalog_id`, `mw`) are preserved verbatim in `results.csv`. |
 
 Example `ligands.csv`:
@@ -100,6 +106,22 @@ diffdock-mlx \
 - **SDF output modes (`--sdf_mode`):** `single` *(default)* writes one multi-pose `<out_dir>/<name>.sdf` per molecule; `multiple` writes one combined `<out_dir>/docked_poses.sdf` in input CSV row order then pose rank order (`1..K`).
 - **Results CSV (`<out_dir>/results.csv`, override with `--out_csv`):** Preserves all original input CSV columns in input order followed by `pose_rank`, `diffdock_confidence`, `vina_affinity`, `vina_inter`, `vina_intra`, `pb_valid`, `pb_failed`, and `status` — 1 row per output pose matching the `.sdf` records 1-to-1. Per-ligand failures are logged as `status="error: ..."` without aborting the batch, and rows sharing a receptor reuse parsed PDB/ESM-2/graph caches automatically.
 
+### Pocket-Targeted Docking
+
+When the binding site is known, set `--type pocket` and supply a reference ligand with 3D coordinates via `--ref_ligand` to define the pocket (or `--pocket_center X,Y,Z` as an explicit fallback). Pocket mode runs OPIG's RL-fine-tuned `RLDiff` all-atom score model paired with `DiffDock-Pocket`'s confidence model. Output poses are evaluated using VinaMetal and PoseBusters:
+
+```bash
+diffdock-mlx \
+  --type pocket \
+  --protein_path protein.pdb \
+  --ref_ligand ref.sdf \
+  --ligand ligand.sdf \
+  --poses 10 \
+  --out_dir results/
+```
+
+Useful pocket flags: `--pocket_buffer 10.0` (cropping buffer in Å), `--include_hetatm true` (retain nearby non-water cofactors/HETATMs), `--skip_confidence` (score-only with VinaMetal/PoseBusters ranking), or combine `--type pocket --ref_ligand ref.sdf --ligand_csv ligands.csv` for batch pocket screening.
+
 ### Confidence Score & Ranking
 
 DiffDock's confidence score (`DIFFDOCK_CONFIDENCE`) is an **unbounded logit where higher (more positive) is better**:
@@ -121,13 +143,15 @@ diffdock-mlx --config config.yaml --poses 20 --ode
 
 ### Model Weights & Caching
 
-The DiffDock-L model weights have been converted into MLX format and can be found on HuggingFace [here](https://huggingface.co/Tlint101/DiffDock-MLX). On first run, DiffDock-MLX downloads all required model weights into a **`models/`** folder inside the current working directory:
-
+Both blind (DiffDock-L) and pocket (DiffDock-Pocket and RLDiff) model weights have been converted into MLX .safetensors format and can be found on HuggingFace [here](https://huggingface.co/Tlint101/DiffDock-MLX). On first run, DiffDock-MLX will download required model weights into a **`models/`** folder inside the current working directory:
 ```text
 models/
-├── score_model/        # DiffDock-MLX score model (~115 MB)
-├── confidence_model/   # DiffDock-MLX confidence model (~18 MB)
-└── esm2/               # Meta ESM-2 650M protein encoder (~2.5 GB)
+├── score_model/            # DiffDock-L blind score model (~115 MB)
+├── confidence_model/       # DiffDock-L blind confidence model (~18 MB)
+├── pocket/                 # Fetched on demand only for --type pocket
+│   ├── score_model/        # RLDiff / DiffDock-Pocket RL score model (~289 MB)
+│   └── confidence_model/   # DiffDock-Pocket confidence model (~18 MB)
+└── esm2/                   # Meta ESM-2 650M protein encoder (~2.5 GB, shared)
 ```
 
 Subsequent runs automatically reuse the weights in `models/` offline with no re-downloading.
@@ -147,6 +171,8 @@ diffdock-mlx \
 ## Attribution
 
 - **DiffDock / DiffDock-L (`v1.1.3`):** [gcorso/DiffDock](https://github.com/gcorso/DiffDock) — Gabriele Corso, Hannes Stärk, Bowen Jing, Regina Barzilay, Tommi Jaakkola (MIT License).
+- **DiffDock-Pocket (`v1.0.0`):** [plainerman/diffdock-pocket](https://github.com/plainerman/diffdock-pocket) — Plainer et al., 2023 (MIT License).
+- **DiffDock-Pocket RL / RLDiff (`v1.0.0`):** [oxpig/RLDiff](https://github.com/oxpig/RLDiff) — Broster et al., *Chem. Sci.* 2026 (MIT License).
 - **ESM-2 (`esm2_t33_650M_UR50D`):** [facebook/esm2_t33_650M_UR50D](https://huggingface.co/facebook/esm2_t33_650M_UR50D) — Meta AI Research (MIT License).
 - **Equivariant MLX Primitives:** [e3nn-mlx](https://github.com/lamalab-org/e3nn_mlx) and [Apple MLX](https://github.com/ml-explore/mlx).
 - **Metal Vina / Vinardo Scoring:** [tlint101/VinaMetal](https://github.com/tlint101/VinaMetal) (`vina-metal`, Apache-2.0 License).
