@@ -22,6 +22,7 @@ dist/
 build/
 
 # Test, linter & notebook caches/outputs
+notes/
 scripts/
 .pytest_cache/
 .ruff_cache/
