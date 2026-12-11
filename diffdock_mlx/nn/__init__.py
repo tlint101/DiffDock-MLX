@@ -27,6 +27,13 @@ from diffdock_mlx.nn.equivariant import (
     sinusoidal_embedding,
     unsimplified_full_tp_irreps,
 )
+from diffdock_mlx.nn.pocket_score_model import (
+    AllAtomScoreModelInputs,
+    DiffDockAllAtomScoreModel,
+    prepare_all_atom_score_inputs,
+    prepare_all_atom_score_inputs_batch,
+    prepare_all_atom_score_inputs_from_graph,
+)
 from diffdock_mlx.nn.score_model import (
     DiffDockScoreModel,
     ReceptorEmbeddingCache,
@@ -51,8 +58,10 @@ __all__ = [
     "LIG_FEATURE_DIMS",
     "REC_ATOM_FEATURE_DIMS",
     "REC_RESIDUE_FEATURE_DIMS",
+    "AllAtomScoreModelInputs",
     "AtomEncoder",
     "ConfidenceModelInputs",
+    "DiffDockAllAtomScoreModel",
     "DiffDockConfidenceModel",
     "DiffDockScoreModel",
     "EquivariantBatchNorm",
@@ -69,6 +78,9 @@ __all__ = [
     "load_single_model",
     "make_fc_block",
     "make_fully_connected_tp",
+    "prepare_all_atom_score_inputs",
+    "prepare_all_atom_score_inputs_batch",
+    "prepare_all_atom_score_inputs_from_graph",
     "prepare_confidence_inputs",
     "prepare_confidence_inputs_batch",
     "prepare_confidence_inputs_from_graph",

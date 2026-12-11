@@ -4,14 +4,18 @@ Provides:
 - ``EquivariantBatchNorm``: PyTorch ``e3nn.nn.BatchNorm``-compatible equivariant
   batch normalization with public MLX state keys (``weight``, ``bias``,
   ``running_mean``, ``running_var``) for ``strict=True`` checkpoint loading.
+- ``FasterTensorProduct``: Pure-MLX ``l <= 1`` tensor product matching
+  ``DiffDock-Pocket`` (``models/layers.py:FasterTensorProduct``) weight layout,
+  scaling, and ``mx.compile`` compatibility.
 - ``scatter_sum`` and ``scatter_mean``: Functional, sink-node bucket-padding-safe
   edge-to-node scatter reductions compatible with ``mx.compile``.
 - ``sinusoidal_embedding`` / ``get_timestep_embedding``: Diffusion timestep encodings.
 - ``GaussianSmearing``: Radial basis distance expansion (constant ``_offset`` buffer
   outside ``parameters()`` so Phase 4 strips ``*.distance_expansion.offset`` cleanly).
-- ``AtomEncoder`` (for ``CGModel``) and ``OldAtomEncoder`` (for ``AAOldModel``).
+- ``AtomEncoder`` (for ``CGModel`` and Pocket score models) and ``OldAtomEncoder``
+  (for ``AAOldModel`` and Pocket confidence models).
 - ``TensorProductConvLayer`` (for ``CGModel``) and ``OldTensorProductConvLayer``
-  (for ``AAOldModel``).
+  (for ``AAOldModel`` and DiffDock-Pocket models).
 """
 
 from __future__ import annotations
@@ -493,19 +497,38 @@ class OldAtomEncoder(nn.Module):
         feature_dims: tuple[Sequence[int], int],
         sigma_embed_dim: int,
         lm_embedding_type: str | None = None,
+        lm_embedding_dim: int = 1280,
     ) -> None:
+        """
+        Initialize the legacy categorical/scalar/LM node feature encoder.
+
+        :param emb_dim: Output node embedding dimension.
+        :param feature_dims: Tuple ``(categorical_vocab_sizes, num_continuous_features)``.
+        :param sigma_embed_dim: Diffusion timestep/sigma embedding width.
+        :param lm_embedding_type: Optional language-model embedding mode
+            (``"esm"``, ``"precomputed"``, or ``None`` to disable LM features).
+        :param lm_embedding_dim: Language-model embedding width used when
+            ``lm_embedding_type`` is enabled (default ``1280`` for ESM-2 650M).
+        :raises ValueError: If ``lm_embedding_type`` is unsupported or
+            ``lm_embedding_dim <= 0`` when ``lm_embedding_type`` is enabled.
+        """
         super().__init__()
         self.atom_embedding_list = [nn.Embedding(int(dim), emb_dim) for dim in feature_dims[0]]
         self.num_categorical_features = len(feature_dims[0])
         self.num_scalar_features = int(feature_dims[1]) + int(sigma_embed_dim)
-        self.lm_embedding_type = lm_embedding_type
+        self.lm_embedding_type = None if lm_embedding_type is False else lm_embedding_type
         self.lm_embedding_dim = 0
 
         if self.num_scalar_features > 0:
             self.linear = nn.Linear(self.num_scalar_features, emb_dim)
         if self.lm_embedding_type is not None:
             if self.lm_embedding_type in ("esm", "precomputed"):
-                self.lm_embedding_dim = 1280
+                lm_dim = int(lm_embedding_dim)
+                if lm_dim <= 0:
+                    raise ValueError(
+                        f"lm_embedding_dim must be positive when lm_embedding_type is set, got {lm_dim}"
+                    )
+                self.lm_embedding_dim = lm_dim
             else:
                 raise ValueError(
                     f"Unsupported lm_embedding_type for OldAtomEncoder: {lm_embedding_type!r}"
@@ -513,6 +536,13 @@ class OldAtomEncoder(nn.Module):
             self.lm_embedding_layer = nn.Linear(self.lm_embedding_dim + emb_dim, emb_dim)
 
     def __call__(self, x: mx.array) -> mx.array:
+        """
+        Encode categorical, scalar, and optional LM features into ``emb_dim`` vectors.
+
+        :param x: Input node feature matrix of shape ``(N, num_features)``.
+        :return: Encoded node embeddings of shape ``(N, emb_dim)``.
+        :raises ValueError: If ``x.shape[1]`` does not match the expected feature count.
+        """
         expected = (
             self.num_categorical_features
             + self.num_scalar_features
@@ -529,7 +559,7 @@ class OldAtomEncoder(nn.Module):
             x_embedding = x_embedding + self.linear(
                 x[:, self.num_categorical_features : self.num_categorical_features + self.num_scalar_features]
             )
-        if self.lm_embedding_type is not None:
+        if self.lm_embedding_dim > 0:
             x_embedding = self.lm_embedding_layer(
                 mx.concatenate([x_embedding, x[:, -self.lm_embedding_dim :]], axis=1)
             )
@@ -640,6 +670,227 @@ def make_fully_connected_tp(
     )
 
 
+_INV_SQRT2: float = 1.0 / math.sqrt(2.0)
+_INV_SQRT3: float = 1.0 / math.sqrt(3.0)
+
+
+class FasterTensorProduct(nn.Module):
+    """Pure-MLX ``l <= 1`` tensor product matching ``DiffDock-Pocket`` verbatim.
+
+    Exact port of ``models/layers.py:FasterTensorProduct`` for first-order
+    spherical harmonics ``sh_irreps = 1x0e + 1x1o`` and ``l in {0, 1}`` node
+    irreps (``0e``, ``1o``, ``1e``, ``0o``). Preserves the exact upstream flat
+    weight packing order (``0e``, ``1o``, ``1e``, ``0o``), per-path Clebsch-Gordan
+    factors (``1/sqrt(3)`` dot products, ``1/sqrt(2)`` cross products), and
+    ``1/sqrt(in_paths)`` weight normalization so ``fc`` weights load with
+    ``strict=True``.
+
+    All non-tensor metadata is stored via ``object.__setattr__`` so
+    ``self.parameters()`` and ``self.state`` remain empty (zero ``*.tp.*`` keys)
+    and ``mx.compile(..., inputs=model.state)`` traces cleanly.
+
+    :ivar in_irreps: Normalized input node irreps (``l <= 1``).
+    :ivar sh_irreps: First-order spherical harmonic irreps (``1x0e + 1x1o``).
+    :ivar out_irreps: Normalized output message irreps (``l <= 1``).
+    :ivar weight_shapes: Mapping from irrep key (``'0e'``, ``'1o'``, ``'1e'``,
+        ``'0o'``) to ``(in_paths, out_mul)`` weight matrix shapes.
+    :ivar weight_numel: Total number of flat external weights expected per edge.
+    """
+
+    def __init__(
+        self,
+        in_irreps: o3.Irreps | str,
+        sh_irreps: o3.Irreps | str,
+        out_irreps: o3.Irreps | str,
+    ) -> None:
+        """
+        Initialize a first-order ``FasterTensorProduct`` module.
+
+        :param in_irreps: Input feature irreps containing only ``0e, 1o, 1e, 0o``.
+        :param sh_irreps: Spherical harmonic irreps; must equal ``1x0e + 1x1o``.
+        :param out_irreps: Output feature irreps containing only ``0e, 1o, 1e, 0o``.
+        :raises ValueError: If ``sh_irreps != 1x0e + 1x1o``, or if ``in_irreps``
+            or ``out_irreps`` contains unsupported (``l > 1``) or duplicate irreps.
+        """
+        super().__init__()
+        sh = o3.Irreps(sh_irreps).remove_zero_multiplicities()
+        if sh != o3.Irreps("1x0e + 1x1o"):
+            raise ValueError(
+                f"FasterTensorProduct requires sh_irreps == '1x0e+1x1o', got {sh}"
+            )
+        in_ir = o3.Irreps(in_irreps).remove_zero_multiplicities()
+        out_ir = o3.Irreps(out_irreps).remove_zero_multiplicities()
+
+        in_muls: dict[str, int] = {"0e": 0, "1o": 0, "1e": 0, "0o": 0}
+        out_muls: dict[str, int] = {"0e": 0, "1o": 0, "1e": 0, "0o": 0}
+        for part in in_ir:
+            key = str(part.ir)
+            if key not in in_muls:
+                raise ValueError(
+                    f"FasterTensorProduct only supports l in {{0, 1}} in_irreps, got {part.ir}"
+                )
+            if in_muls[key] != 0:
+                raise ValueError(f"Duplicate irrep {key!r} in in_irreps: {in_ir}")
+            in_muls[key] = part.mul
+
+        for part in out_ir:
+            key = str(part.ir)
+            if key not in out_muls:
+                raise ValueError(
+                    f"FasterTensorProduct only supports l in {{0, 1}} out_irreps, got {part.ir}"
+                )
+            if out_muls[key] != 0:
+                raise ValueError(f"Duplicate irrep {key!r} in out_irreps: {out_ir}")
+            out_muls[key] = part.mul
+
+        weight_shapes: dict[str, tuple[int, int]] = {
+            "0e": (in_muls["0e"] + in_muls["1o"], out_muls["0e"]),
+            "1o": (in_muls["0e"] + in_muls["1o"] + in_muls["1e"], out_muls["1o"]),
+            "1e": (in_muls["1o"] + in_muls["1e"] + in_muls["0o"], out_muls["1e"]),
+            "0o": (in_muls["1e"] + in_muls["0o"], out_muls["0o"]),
+        }
+        weight_numel = sum(a * b for a, b in weight_shapes.values())
+
+        in_slices: tuple[tuple[str, int, int, int, int], ...] = tuple(
+            (str(part.ir), sl.start, sl.stop, part.mul, part.ir.l)
+            for part, sl in zip(in_ir, in_ir.slices())
+        )
+        out_order: tuple[str, ...] = tuple(str(part.ir) for part in out_ir)
+
+        weight_meta: dict[str, tuple[int, int, int, int, float]] = {}
+        cursor = 0
+        for key, (in_c, out_c) in weight_shapes.items():
+            size = in_c * out_c
+            inv_sqrt_in = (1.0 / math.sqrt(in_c)) if in_c > 0 else 0.0
+            weight_meta[key] = (cursor, cursor + size, in_c, out_c, inv_sqrt_in)
+            cursor += size
+
+        # Store static metadata outside nn.Module._state so parameters()/state stay empty.
+        object.__setattr__(self, "in_irreps", in_ir)
+        object.__setattr__(self, "sh_irreps", sh)
+        object.__setattr__(self, "out_irreps", out_ir)
+        object.__setattr__(self, "irreps_in1", in_ir)
+        object.__setattr__(self, "irreps_in2", sh)
+        object.__setattr__(self, "irreps_out", out_ir)
+        object.__setattr__(self, "weight_shapes", weight_shapes)
+        object.__setattr__(self, "weight_numel", weight_numel)
+        object.__setattr__(self, "_in_slices", in_slices)
+        object.__setattr__(self, "_out_order", out_order)
+        object.__setattr__(self, "_out_set", frozenset(out_order))
+        object.__setattr__(self, "_weight_meta", weight_meta)
+
+    def _extra_repr(self) -> str:
+        return (
+            f"in_irreps={self.in_irreps}, sh_irreps={self.sh_irreps}, "
+            f"out_irreps={self.out_irreps}, weight_numel={self.weight_numel}"
+        )
+
+    def __call__(self, x: mx.array, sh: mx.array, weight: mx.array) -> mx.array:
+        """
+        Evaluate the weighted first-order tensor product.
+
+        :param x: Input node features of shape ``(..., in_irreps.dim)``.
+        :param sh: Edge spherical harmonics ``1x0e + 1x1o`` of shape ``(..., 4)``.
+        :param weight: External per-edge weights of shape ``(..., weight_numel)``.
+        :return: Output features of shape ``(..., out_irreps.dim)``.
+        :raises ValueError: If trailing feature, SH, or weight dimensions do not match.
+        """
+        if x.shape[-1] != self.in_irreps.dim:
+            raise ValueError(
+                f"FasterTensorProduct expected x.shape[-1] == {self.in_irreps.dim}, got {x.shape[-1]}"
+            )
+        if sh.shape[-1] != 4:
+            raise ValueError(
+                f"FasterTensorProduct expected sh.shape[-1] == 4, got {sh.shape[-1]}"
+            )
+        if weight.shape[-1] != self.weight_numel:
+            raise ValueError(
+                f"FasterTensorProduct expected weight.shape[-1] == {self.weight_numel}, got {weight.shape[-1]}"
+            )
+
+        x_batch = x.shape[:-1]
+        w_batch = weight.shape[:-1]
+
+        in_dict: dict[str, mx.array] = {}
+        for key, start, stop, mul, l_order in self._in_slices:
+            part = x[..., start:stop]
+            if l_order == 1:
+                part = part.reshape(*x_batch, mul, 3)
+            in_dict[key] = part
+
+        sh_0e = sh[..., 0]
+        sh_1o = sh[..., 1:]
+        sh_0e_s = sh_0e[..., None]
+        sh_0e_v = sh_0e[..., None, None]
+        sh_1o_v = sh_1o[..., None, :]
+
+        out_terms: dict[str, list[mx.array]] = {k: [] for k in self._out_order}
+        if "0e" in in_dict:
+            x_0e = in_dict["0e"]
+            if "0e" in self._out_set:
+                out_terms["0e"].append(x_0e * sh_0e_s)
+            if "1o" in self._out_set:
+                out_terms["1o"].append(x_0e[..., None] * sh_1o_v)
+        if "1o" in in_dict:
+            x_1o = in_dict["1o"]
+            if "0e" in self._out_set:
+                out_terms["0e"].append(mx.sum(x_1o * sh_1o_v, axis=-1) * _INV_SQRT3)
+            if "1o" in self._out_set:
+                out_terms["1o"].append(x_1o * sh_0e_v)
+            if "1e" in self._out_set:
+                out_terms["1e"].append(
+                    mx.linalg.cross(x_1o, sh_1o_v, axis=-1) * _INV_SQRT2
+                )
+        if "1e" in in_dict:
+            x_1e = in_dict["1e"]
+            if "1o" in self._out_set:
+                out_terms["1o"].append(
+                    mx.linalg.cross(x_1e, sh_1o_v, axis=-1) * _INV_SQRT2
+                )
+            if "1e" in self._out_set:
+                out_terms["1e"].append(x_1e * sh_0e_v)
+            if "0o" in self._out_set:
+                out_terms["0o"].append(mx.sum(x_1e * sh_1o_v, axis=-1) * _INV_SQRT3)
+        if "0o" in in_dict:
+            x_0o = in_dict["0o"]
+            if "1e" in self._out_set:
+                out_terms["1e"].append(x_0o[..., None] * sh_1o_v)
+            if "0o" in self._out_set:
+                out_terms["0o"].append(x_0o * sh_0e_s)
+
+        out_parts: list[mx.array] = []
+        for key in self._out_order:
+            w_start, w_stop, in_c, out_c, inv_sqrt_in = self._weight_meta[key]
+            terms = out_terms[key]
+            if key in ("0e", "0o"):
+                if in_c == 0:
+                    out_parts.append(mx.zeros((*x_batch, out_c), dtype=x.dtype))
+                else:
+                    feats = (
+                        terms[0] if len(terms) == 1 else mx.concatenate(terms, axis=-1)
+                    )
+                    w = weight[..., w_start:w_stop].reshape(*w_batch, in_c, out_c)
+                    out_parts.append(
+                        mx.matmul(feats[..., None, :], w).squeeze(axis=-2) * inv_sqrt_in
+                    )
+            else:
+                if in_c == 0:
+                    out_parts.append(mx.zeros((*x_batch, out_c * 3), dtype=x.dtype))
+                else:
+                    feats = (
+                        terms[0] if len(terms) == 1 else mx.concatenate(terms, axis=-2)
+                    )
+                    w = weight[..., w_start:w_stop].reshape(*w_batch, in_c, out_c)
+                    out_vec = mx.matmul(w.swapaxes(-1, -2), feats) * inv_sqrt_in
+                    out_parts.append(out_vec.reshape(*out_vec.shape[:-2], out_c * 3))
+
+        if not out_parts:
+            return mx.zeros((*x_batch, 0), dtype=x.dtype)
+        if len(out_parts) == 1:
+            return out_parts[0]
+        return mx.concatenate(out_parts, axis=-1)
+
+
 def _pad_right(x: mx.array, target_dim: int) -> mx.array:
     """Zero-pad the last dimension of ``x`` up to ``target_dim``."""
     pad = target_dim - x.shape[-1]
@@ -649,14 +900,16 @@ def _pad_right(x: mx.array, target_dim: int) -> mx.array:
 
 
 class TensorProductConvLayer(nn.Module):
-    """Equivariant tensor-product message-passing layer for ``CGModel`` (``old_score_model: false``).
+    """Equivariant tensor-product message-passing layer for ``CGModel`` and Pocket models.
 
     Matches ``models/tensor_layers.py:TensorProductConvLayer`` verbatim:
-    - Uses ``o3.FullyConnectedTensorProduct(..., shared_weights=False)`` (or
+    - Uses ``FasterTensorProduct`` when ``faster=True`` (``sh_lmax=1, l <= 1``),
+      otherwise ``o3.FullyConnectedTensorProduct(..., shared_weights=False)`` (or
       unsimplified ``o3.TensorProduct`` when ``preserve_unsimplified_sh=True``).
     - Messages flow ``sender (edge_src) -> receiver (edge_dst)`` with bucket-safe
       ``scatter_mean`` (or ``scatter_sum``).
-    - Applies ``EquivariantBatchNorm`` **before** the residual addition.
+    - Applies ``EquivariantBatchNorm`` **before** the residual addition, with
+      ``mx.compile``-safe zero-edge BN skipping when ``skip_bn_if_empty=True``.
     """
 
     def __init__(
@@ -674,7 +927,30 @@ class TensorProductConvLayer(nn.Module):
         activation: str = "relu",
         preserve_unsimplified_sh: bool = False,
         use_custom_kernel: bool = True,
+        faster: bool = False,
+        skip_bn_if_empty: bool = True,
     ) -> None:
+        """
+        Initialize a ``TensorProductConvLayer``.
+
+        :param in_irreps: Sender node input irreps.
+        :param sh_irreps: Edge spherical harmonic irreps.
+        :param out_irreps: Receiver node output irreps.
+        :param n_edge_features: Input edge feature dimension to ``fc``.
+        :param residual: Add padded residual connection after ``batch_norm`` when ``True``.
+        :param batch_norm: Enable ``EquivariantBatchNorm`` on aggregated messages.
+        :param dropout: Dropout probability inside ``fc``.
+        :param hidden_features: Hidden width of ``fc`` (defaults to ``n_edge_features``).
+        :param edge_groups: Number of separate edge-weight MLPs (``1`` for single-group).
+        :param tp_weights_layers: Number of linear layers in each ``fc`` block.
+        :param activation: Activation function name for ``fc`` (``"relu"`` or ``"silu"``).
+        :param preserve_unsimplified_sh: Preserve unsimplified ``sh_irreps`` path ordering
+            when ``faster=False``.
+        :param use_custom_kernel: Enable custom Metal tensor-product kernels when ``faster=False``.
+        :param faster: Use ``FasterTensorProduct`` instead of ``o3.TensorProduct`` when ``True``.
+        :param skip_bn_if_empty: Skip ``batch_norm`` (returning zero updates) when there are
+            zero real edges (both ``edge_src.shape[0] == 0`` and all-zero ``edge_mask``).
+        """
         super().__init__()
         self.in_irreps = o3.Irreps(in_irreps)
         self.sh_irreps = o3.Irreps(sh_irreps)
@@ -682,15 +958,24 @@ class TensorProductConvLayer(nn.Module):
         self.out_size = self.out_irreps.dim
         self.residual = bool(residual)
         self.edge_groups = int(edge_groups)
+        self.faster = bool(faster)
+        self.skip_bn_if_empty = bool(skip_bn_if_empty)
 
         hidden_dim = n_edge_features if hidden_features is None else int(hidden_features)
-        self.tp = make_fully_connected_tp(
-            self.in_irreps,
-            self.sh_irreps,
-            self.out_irreps,
-            preserve_unsimplified_sh=preserve_unsimplified_sh,
-            use_custom_kernel=use_custom_kernel,
-        )
+        if self.faster:
+            self.tp: nn.Module = FasterTensorProduct(
+                self.in_irreps,
+                self.sh_irreps,
+                self.out_irreps,
+            )
+        else:
+            self.tp = make_fully_connected_tp(
+                self.in_irreps,
+                self.sh_irreps,
+                self.out_irreps,
+                preserve_unsimplified_sh=preserve_unsimplified_sh,
+                use_custom_kernel=use_custom_kernel,
+            )
 
         if self.edge_groups == 1:
             self.fc: nn.Sequential | list[nn.Sequential] = make_fc_block(
@@ -732,7 +1017,22 @@ class TensorProductConvLayer(nn.Module):
         receiver_attr: mx.array | None = None,
         edge_weight: float | mx.array = 1.0,
     ) -> mx.array:
-        """Single edge-group forward pass (``edge_groups == 1``)."""
+        """
+        Single edge-group forward pass (``edge_groups == 1``).
+
+        :param sender_attr: Sender node feature tensor of shape ``(N_src, in_dim)``.
+        :param edge_src: Sender node indices of shape ``(E,)``.
+        :param edge_dst: Receiver node indices of shape ``(E,)`` (with optional sink ``out_nodes``).
+        :param edge_attr: Edge feature tensor of shape ``(E, n_edge_features)``.
+        :param edge_sh: Edge spherical harmonics of shape ``(E, sh_dim)``.
+        :param out_nodes: Number of receiver nodes (defaults to ``sender_attr.shape[0]``).
+        :param reduce: Scatter reduction (``"mean"`` or ``"sum"``).
+        :param edge_mask: Optional binary float mask of shape ``(E,)`` for bucket padding.
+        :param receiver_attr: Optional receiver node tensor for residual addition.
+        :param edge_weight: Optional scalar or per-edge multiplicative weight.
+        :return: Updated receiver features of shape ``(out_nodes, out_size)``.
+        :raises ValueError: If ``edge_groups != 1`` or ``reduce`` is unsupported.
+        """
         if self.edge_groups != 1:
             raise ValueError("forward_single requires edge_groups == 1")
         n_out = sender_attr.shape[0] if out_nodes is None else int(out_nodes)
@@ -740,6 +1040,8 @@ class TensorProductConvLayer(nn.Module):
 
         if edge_src.shape[0] == 0:
             out = mx.zeros((n_out, self.out_size), dtype=sender_attr.dtype)
+            if not self.skip_bn_if_empty and self.batch_norm is not None:
+                out = self.batch_norm(out)
         else:
             assert isinstance(self.fc, nn.Sequential)
             weights = self.fc(edge_attr) * edge_weight
@@ -752,7 +1054,12 @@ class TensorProductConvLayer(nn.Module):
                 raise ValueError(f"Unsupported reduce={reduce!r}")
 
             if self.batch_norm is not None:
-                out = self.batch_norm(out)
+                bn_out = self.batch_norm(out)
+                if self.skip_bn_if_empty and edge_mask is not None:
+                    has_edges = mx.sum(edge_mask) > 0
+                    out = mx.where(has_edges, bn_out, mx.zeros_like(bn_out))
+                else:
+                    out = bn_out
 
         if self.residual:
             out = out + _pad_right(res_base, out.shape[-1])
@@ -769,7 +1076,18 @@ class TensorProductConvLayer(nn.Module):
         reduce: str = "mean",
         receiver_attr: mx.array | None = None,
     ) -> mx.array:
-        """Multi-group forward pass over ``(edge_src, edge_dst, edge_attr, edge_sh, edge_mask)``."""
+        """
+        Multi-group forward pass over ``(edge_src, edge_dst, edge_attr, edge_sh, edge_mask)``.
+
+        :param node_attr: Sender node features of shape ``(N_src, in_dim)``.
+        :param group_inputs: Sequence of ``edge_groups`` tuples
+            ``(edge_src, edge_dst, edge_attr, edge_sh, edge_mask)``.
+        :param out_nodes: Number of receiver nodes (defaults to ``node_attr.shape[0]``).
+        :param reduce: Scatter reduction (``"mean"`` or ``"sum"``).
+        :param receiver_attr: Optional receiver node tensor for residual addition.
+        :return: Updated receiver features of shape ``(out_nodes, out_size)``.
+        :raises ValueError: If ``len(group_inputs) != edge_groups`` or ``reduce`` is unsupported.
+        """
         if len(group_inputs) != self.edge_groups:
             raise ValueError(
                 f"Expected {self.edge_groups} edge groups, got {len(group_inputs)}"
@@ -781,6 +1099,8 @@ class TensorProductConvLayer(nn.Module):
         total_out = mx.zeros((n_out, self.out_size), dtype=dtype)
         total_counts = mx.zeros((n_out,), dtype=dtype)
         any_edges = False
+        all_masked = True
+        mask_total = mx.array(0.0, dtype=dtype)
 
         for g_idx, (edge_src, edge_dst, edge_attr, edge_sh, edge_mask) in enumerate(
             group_inputs
@@ -794,6 +1114,10 @@ class TensorProductConvLayer(nn.Module):
             total_out = total_out + scatter_sum(
                 msg, edge_dst, dim_size=n_out, edge_mask=edge_mask
             )
+            if edge_mask is None:
+                all_masked = False
+            else:
+                mask_total = mask_total + mx.sum(edge_mask.astype(dtype))
             if reduce == "mean":
                 w_cnt = (
                     edge_mask.astype(dtype)
@@ -809,6 +1133,8 @@ class TensorProductConvLayer(nn.Module):
 
         if not any_edges:
             out = total_out
+            if not self.skip_bn_if_empty and self.batch_norm is not None:
+                out = self.batch_norm(out)
         else:
             if reduce == "mean":
                 denom = mx.maximum(total_counts, mx.array(1.0, dtype=dtype))[:, None]
@@ -819,7 +1145,12 @@ class TensorProductConvLayer(nn.Module):
                 raise ValueError(f"Unsupported reduce={reduce!r}")
 
             if self.batch_norm is not None:
-                out = self.batch_norm(out)
+                bn_out = self.batch_norm(out)
+                if self.skip_bn_if_empty and all_masked:
+                    has_edges = mask_total > 0
+                    out = mx.where(has_edges, bn_out, mx.zeros_like(bn_out))
+                else:
+                    out = bn_out
 
         if self.residual:
             out = out + _pad_right(res_base, out.shape[-1])
@@ -854,12 +1185,20 @@ class TensorProductConvLayer(nn.Module):
 
 
 class OldTensorProductConvLayer(nn.Module):
-    """Legacy equivariant message-passing layer for ``AAOldModel`` (``old_filtering_model: true``).
+    """Equivariant message-passing layer for ``AAOldModel`` and DiffDock-Pocket models.
 
-    Matches ``models/tensor_layers.py:OldTensorProductConvLayer`` verbatim:
+    Matches ``models/tensor_layers.py:OldTensorProductConvLayer`` (blind DiffDock-L)
+    and ``DiffDock-Pocket/models/score_model.py:TensorProductConvLayer`` verbatim:
     - Always uses 2-layer ``fc`` MLP (``Linear -> ReLU -> Dropout -> Linear``).
-    - Applies optional residual **before** ``EquivariantBatchNorm`` (note ``AAOldModel``
-      instantiates every layer with ``residual=False`` and sums residuals externally).
+    - Selects ``FasterTensorProduct`` when ``faster=True`` (``sh_lmax=1, l <= 1``)
+      and ``o3.FullyConnectedTensorProduct`` when ``faster=False``.
+    - Applies optional residual **before** ``EquivariantBatchNorm`` (note both
+      ``AAOldModel`` and DiffDock-Pocket instantiate every layer with ``residual=False``).
+    - When ``skip_bn_if_empty=True`` (default when ``faster=True``, ``False`` by
+      default when ``faster=False`` to preserve blind ``AAOldModel``), zero-edge
+      inputs return exact zeros and skip ``batch_norm`` in both eager
+      (``edge_src.shape[0] == 0``) and ``mx.compile`` bucket-padded
+      (all-zero ``edge_mask``) paths.
     """
 
     def __init__(
@@ -873,23 +1212,56 @@ class OldTensorProductConvLayer(nn.Module):
         dropout: float = 0.0,
         hidden_features: int | None = None,
         use_custom_kernel: bool = True,
+        faster: bool = False,
+        skip_bn_if_empty: bool | None = None,
+        preserve_unsimplified_sh: bool = False,
     ) -> None:
+        """
+        Initialize an ``OldTensorProductConvLayer``.
+
+        :param in_irreps: Sender node input irreps.
+        :param sh_irreps: Edge spherical harmonic irreps.
+        :param out_irreps: Receiver node output irreps.
+        :param n_edge_features: Input edge feature dimension to ``fc``.
+        :param residual: Add padded residual connection before ``batch_norm`` when ``True``.
+        :param batch_norm: Enable ``EquivariantBatchNorm`` on aggregated messages.
+        :param dropout: Dropout probability inside ``fc``.
+        :param hidden_features: Hidden width of ``fc`` (defaults to ``n_edge_features``).
+        :param use_custom_kernel: Enable custom Metal tensor-product kernels when ``faster=False``.
+        :param faster: Use ``FasterTensorProduct`` instead of ``o3.TensorProduct`` when ``True``.
+        :param skip_bn_if_empty: When ``True``, return exact zeros and skip ``batch_norm``
+            on empty edge sets (both ``edge_src.shape[0] == 0`` and all-zero ``edge_mask``).
+            Defaults to ``faster`` (``False`` for blind ``AAOldModel``, ``True`` for Pocket
+            ``faster=True`` layers).
+        :param preserve_unsimplified_sh: Preserve unsimplified ``sh_irreps`` path ordering
+            when ``faster=False``.
+        """
         super().__init__()
         self.in_irreps = o3.Irreps(in_irreps)
         self.sh_irreps = o3.Irreps(sh_irreps)
         self.out_irreps = o3.Irreps(out_irreps)
         self.out_size = self.out_irreps.dim
         self.residual = bool(residual)
+        self.faster = bool(faster)
+        self.skip_bn_if_empty = (
+            self.faster if skip_bn_if_empty is None else bool(skip_bn_if_empty)
+        )
         hidden_dim = n_edge_features if hidden_features is None else int(hidden_features)
 
-        self.tp = o3.FullyConnectedTensorProduct(
-            self.in_irreps,
-            self.sh_irreps,
-            self.out_irreps,
-            shared_weights=False,
-            internal_weights=False,
-            use_custom_kernel=use_custom_kernel,
-        )
+        if self.faster:
+            self.tp: nn.Module = FasterTensorProduct(
+                self.in_irreps,
+                self.sh_irreps,
+                self.out_irreps,
+            )
+        else:
+            self.tp = make_fully_connected_tp(
+                self.in_irreps,
+                self.sh_irreps,
+                self.out_irreps,
+                preserve_unsimplified_sh=preserve_unsimplified_sh,
+                use_custom_kernel=use_custom_kernel,
+            )
         self.fc = nn.Sequential(
             nn.Linear(n_edge_features, hidden_dim),
             nn.ReLU(),
@@ -914,25 +1286,52 @@ class OldTensorProductConvLayer(nn.Module):
         receiver_attr: mx.array | None = None,
         edge_weight: float | mx.array = 1.0,
     ) -> mx.array:
+        """
+        Run equivariant message passing over a single edge group.
+
+        :param sender_attr: Sender node feature tensor of shape ``(N_src, in_dim)``.
+        :param edge_src: Sender node indices of shape ``(E,)``.
+        :param edge_dst: Receiver node indices of shape ``(E,)`` (with optional sink ``out_nodes``).
+        :param edge_attr: Edge feature tensor of shape ``(E, n_edge_features)``.
+        :param edge_sh: Edge spherical harmonics of shape ``(E, sh_dim)``.
+        :param out_nodes: Number of receiver nodes (defaults to ``sender_attr.shape[0]``).
+        :param reduce: Scatter reduction (``"mean"`` or ``"sum"``).
+        :param edge_mask: Optional binary float mask of shape ``(E,)`` for bucket padding.
+        :param receiver_attr: Optional receiver node tensor for residual addition.
+        :param edge_weight: Optional scalar or per-edge multiplicative weight.
+        :return: Updated receiver features of shape ``(out_nodes, out_size)``.
+        :raises ValueError: If ``reduce`` is not ``"mean"`` or ``"sum"``.
+        """
         n_out = sender_attr.shape[0] if out_nodes is None else int(out_nodes)
         res_base = sender_attr if receiver_attr is None else receiver_attr
 
         if edge_src.shape[0] == 0:
             out = mx.zeros((n_out, self.out_size), dtype=sender_attr.dtype)
+            if self.skip_bn_if_empty:
+                return out
+            if self.residual:
+                out = out + _pad_right(res_base, out.shape[-1])
+            if self.batch_norm is not None:
+                out = self.batch_norm(out)
+            return out.astype(sender_attr.dtype)
+
+        weights = self.fc(edge_attr) * edge_weight
+        msg = self.tp(sender_attr[edge_src], edge_sh, weights)
+        if reduce == "mean":
+            out = scatter_mean(msg, edge_dst, dim_size=n_out, edge_mask=edge_mask)
+        elif reduce == "sum":
+            out = scatter_sum(msg, edge_dst, dim_size=n_out, edge_mask=edge_mask)
         else:
-            weights = self.fc(edge_attr) * edge_weight
-            msg = self.tp(sender_attr[edge_src], edge_sh, weights)
-            if reduce == "mean":
-                out = scatter_mean(msg, edge_dst, dim_size=n_out, edge_mask=edge_mask)
-            elif reduce == "sum":
-                out = scatter_sum(msg, edge_dst, dim_size=n_out, edge_mask=edge_mask)
-            else:
-                raise ValueError(f"Unsupported reduce={reduce!r}")
+            raise ValueError(f"Unsupported reduce={reduce!r}")
 
         if self.residual:
             out = out + _pad_right(res_base, out.shape[-1])
         if self.batch_norm is not None:
             out = self.batch_norm(out)
+
+        if self.skip_bn_if_empty and edge_mask is not None:
+            has_edges = mx.sum(edge_mask) > 0
+            out = mx.where(has_edges, out, mx.zeros_like(out))
         return out.astype(sender_attr.dtype)
 
 
@@ -943,6 +1342,7 @@ __all__ = [
     "REC_RESIDUE_FEATURE_DIMS",
     "AtomEncoder",
     "EquivariantBatchNorm",
+    "FasterTensorProduct",
     "GaussianSmearing",
     "OldAtomEncoder",
     "OldTensorProductConvLayer",

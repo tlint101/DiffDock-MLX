@@ -40,6 +40,7 @@ from dataclasses import dataclass
 import mlx.core as mx
 import numpy as np
 from scipy.spatial import cKDTree
+from scipy.spatial.distance import cdist
 
 from diffdock_mlx.featurization.ligand import IN_LIG_EDGE_FEATURES, LigandData
 from diffdock_mlx.featurization.protein import ReceptorData
@@ -188,6 +189,75 @@ class ConfidenceGraph:
     la_edge_index: np.ndarray
     ar_edge_index: np.ndarray
     cross_cutoff: float
+
+
+@dataclass
+class AllAtomScoreStepGraph:
+    """
+    Eagerly constructed all-atom heterogeneous graph for one DiffDock-Pocket score step.
+
+    Combines the 6 all-atom edge sets (``lig``, ``rec``, ``atom``, ``lr``, ``la``,
+    ``ar``) with the rotatable-bond neighborhood graph (``tor_bonds``, ``tor_bond_pos``,
+    ``tor_edge_index``) and dynamic ``tr_sigma`` cross cutoff.
+
+    All ``edge_index`` arrays use upstream DiffDock ``(2, E)`` convention
+    ``[receiver, sender]`` where messages flow ``edge_index[1] -> edge_index[0]``.
+    Reversed cross-edge sets (``al``, ``rl``, ``ra``) are obtained by flipping ``la``,
+    ``lr``, and ``ar`` with **un-negated** spherical harmonics matching
+    ``DiffDock-Pocket/models/all_atom_score_model.py``.
+
+    :ivar lig_pos: Ligand heavy-atom coordinates, shape ``(N_lig, 3)``, ``float32``.
+    :ivar rec_pos: Receptor C-alpha coordinates, shape ``(N_rec, 3)``, ``float32``.
+    :ivar rec_residue_features: Categorical residue indices, shape ``(N_rec, 1)``, ``int64``.
+    :ivar atom_pos: Receptor heavy-atom (and kept HETATM) coordinates, shape
+        ``(N_atom, 3)``, ``float32``.
+    :ivar atom_features: Categorical receptor atom features, shape ``(N_atom, 4)``, ``int64``.
+    :ivar residues_to_keep: Boolean mask over receptor residues, shape ``(N_rec_orig,)``,
+        ``bool``.
+    :ivar all_residues_kept: ``True`` iff all residues in the input receptor were kept.
+    :ivar lig_edge_index: Covalent + dynamic ligand radius edges, shape ``(2, E_lig)``,
+        ``int64``.
+    :ivar lig_edge_attr: Ligand edge bond features (zero-padded for radius edges),
+        shape ``(E_lig, 4)``, ``float32``.
+    :ivar rec_edge_index: Intra-receptor C-alpha edges, shape ``(2, E_rec)``, ``int64``.
+    :ivar atom_edge_index: Intra-receptor heavy-atom k-NN edges, shape ``(2, E_atom)``,
+        ``int64``.
+    :ivar lr_edge_index: Dynamic ligand-receptor cross edges ``[lig, rec]``,
+        shape ``(2, E_lr)``, ``int64``.
+    :ivar la_edge_index: Dynamic ligand-atom cross edges ``[lig, atom]``,
+        shape ``(2, E_la)``, ``int64`` (may be empty ``(2, 0)`` at high noise).
+    :ivar ar_edge_index: Atom-to-residue edges ``[atom, rec]``, shape ``(2, N_atom)``,
+        ``int64``.
+    :ivar tor_bonds: Directed rotatable ligand bond endpoints, shape ``(2, N_tor)``,
+        ``int64``.
+    :ivar tor_bond_pos: Rotatable bond midpoint coordinates, shape ``(N_tor, 3)``,
+        ``float32``.
+    :ivar tor_edge_index: Ligand atom neighbors around each rotatable bond midpoint
+        ``[bond_idx, lig_atom_idx]``, shape ``(2, E_tor)``, ``int64``.
+    :ivar cross_cutoff: Effective ``lr`` cross-edge cutoff radius in Ångströms.
+    :ivar crop_cutoff: Effective per-step dynamic ``crop_beyond`` cutoff in Ångströms,
+        or ``None`` when no per-step cropping is applied.
+    """
+
+    lig_pos: np.ndarray
+    rec_pos: np.ndarray
+    rec_residue_features: np.ndarray
+    atom_pos: np.ndarray
+    atom_features: np.ndarray
+    residues_to_keep: np.ndarray
+    all_residues_kept: bool
+    lig_edge_index: np.ndarray
+    lig_edge_attr: np.ndarray
+    rec_edge_index: np.ndarray
+    atom_edge_index: np.ndarray
+    lr_edge_index: np.ndarray
+    la_edge_index: np.ndarray
+    ar_edge_index: np.ndarray
+    tor_bonds: np.ndarray
+    tor_bond_pos: np.ndarray
+    tor_edge_index: np.ndarray
+    cross_cutoff: float
+    crop_cutoff: float | None = None
 
 
 def select_edge_bucket(num_edges: int) -> int:
@@ -597,6 +667,91 @@ def radius(
     )
 
 
+def _build_radius_rec_edges(
+    ca_coords: np.ndarray,
+    *,
+    receptor_radius: float = 15.0,
+    c_alpha_max_neighbors: int | None = 24,
+) -> np.ndarray:
+    """Build DiffDock-Pocket / v1.0 C-alpha radius+cap edges matching ``get_fullrec_graph``.
+
+    Matches ``DiffDock-Pocket/datasets/process_mols.py:661-699`` verbatim:
+    for each residue ``i``, gathers all ``j != i`` with ``dist(i, j) < receptor_radius``,
+    caps at the ``c_alpha_max_neighbors`` closest neighbors if exceeded, falls back to the
+    single closest other residue if isolated, and emits directed edges
+    ``[src=i, dst=j]`` (``flow='target_to_source'``).
+
+    :param ca_coords: Receptor C-alpha coordinates, shape ``(N_res, 3)``.
+    :param receptor_radius: C-alpha distance cutoff in Ångströms (default ``15.0``).
+    :param c_alpha_max_neighbors: Maximum neighbors per residue (default ``24``;
+        ``None`` disables the cap).
+    :return: ``rec_edge_index`` of shape ``(2, E_rec)``, ``int64``.
+    """
+    coords = np.asarray(ca_coords, dtype=np.float32)
+    n = int(coords.shape[0])
+    if n <= 1:
+        return np.zeros((2, 0), dtype=np.int64)
+
+    cutoff = float(receptor_radius)
+    max_nbr = int(c_alpha_max_neighbors) if c_alpha_max_neighbors is not None else None
+
+    src_list: list[np.ndarray] = []
+    dst_list: list[np.ndarray] = []
+
+    if n <= 2500:
+        distances = cdist(coords, coords)
+        for i in range(n):
+            row_d = distances[i]
+            dst = np.nonzero(row_d < cutoff)[0]
+            dst = dst[dst != i]
+            if max_nbr is not None and dst.shape[0] > max_nbr:
+                masked = row_d.copy()
+                masked[i] = np.inf
+                dst = np.argsort(masked, kind="stable")[:max_nbr]
+            elif dst.shape[0] == 0:
+                masked = row_d.copy()
+                masked[i] = np.inf
+                dst = np.asarray([int(np.argmin(masked))], dtype=np.int64)
+            if dst.shape[0] > 0:
+                src_list.append(np.full((dst.shape[0],), i, dtype=np.int64))
+                dst_list.append(dst.astype(np.int64))
+    else:
+        tree = cKDTree(coords.astype(np.float64))
+        query_r = cutoff * (1.0 + 1e-6)
+        ball_lists = tree.query_ball_point(coords.astype(np.float64), query_r)
+        for i, raw_nbrs in enumerate(ball_lists):
+            cand = np.asarray(raw_nbrs, dtype=np.int64)
+            cand = cand[cand != i]
+            if cand.size > 0:
+                dists = np.linalg.norm(
+                    coords[cand].astype(np.float64) - coords[i].astype(np.float64),
+                    axis=-1,
+                )
+                keep = dists < cutoff
+                cand = cand[keep]
+                dists = dists[keep]
+                if max_nbr is not None and cand.size > max_nbr:
+                    order = np.argsort(dists, kind="stable")[:max_nbr]
+                    cand = cand[order]
+                else:
+                    cand = np.sort(cand)
+            if cand.size == 0:
+                _, idx = tree.query(coords[i].astype(np.float64), k=2)
+                idx_arr = np.asarray(idx, dtype=np.int64).reshape(-1)
+                idx_arr = idx_arr[idx_arr != i]
+                cand = idx_arr[:1]
+            if cand.size > 0:
+                src_list.append(np.full((cand.size,), i, dtype=np.int64))
+                dst_list.append(cand.astype(np.int64))
+
+    if not src_list:
+        return np.zeros((2, 0), dtype=np.int64)
+    return np.stack(
+        [np.concatenate(src_list, axis=0), np.concatenate(dst_list, axis=0)],
+        axis=0,
+    )
+
+
 def build_receptor_graph(
     receptor: ReceptorData,
     *,
@@ -605,27 +760,59 @@ def build_receptor_graph(
     atom_radius: float = 5.0,
     atom_max_neighbors: int | None = 8,
     knn_only_graph: bool = True,
+    pocket_rec_graph: bool | None = None,
 ) -> ReceptorGraph:
-    """Build static intra-receptor C-alpha (and optional all-atom) edges.
-
-    Matches ``.ref/DiffDock/datasets/process_mols.py:new_extract_receptor_structure``
-    and ``inference.py:180,195`` (where ``knn_only_graph=True`` for both official
-    v1.1.3 score and confidence models).
     """
-    if knn_only_graph:
+    Build static intra-receptor C-alpha (and optional all-atom) edges.
+
+    Supports both upstream DiffDock graph conventions:
+
+    - **Blind DiffDock-L (``knn_only_graph=True``, uncropped receptor):**
+      Matches ``gcorso/DiffDock@v1.1.3`` ``new_extract_receptor_structure``:
+      C-alpha edges use ``knn_graph(..., k=c_alpha_max_neighbors, flow='source_to_target')``
+      and heavy-atom edges use ``knn_graph(..., k=atom_max_neighbors, flow='source_to_target')``.
+    - **DiffDock-Pocket / radius-graph mode (``pocket_rec_graph=True``, or
+      ``receptor.is_pocket_cropped=True`` when ``pocket_rec_graph is None``, or
+      ``knn_only_graph=False``):**
+      Matches ``DiffDock-Pocket/datasets/process_mols.py:get_fullrec_graph`` and
+      ``models/all_atom_score_model.py:build_atom_conv_graph``: C-alpha edges use
+      ``receptor_radius`` cutoff capped at ``c_alpha_max_neighbors`` with isolated-node
+      fallback and ``[query_i, neighbor_j]`` direction, while heavy-atom edges use
+      ``knn_graph(..., k=atom_max_neighbors, flow='source_to_target')``.
+
+    :param receptor: Parsed (or pocket-cropped) ``ReceptorData``.
+    :param receptor_radius: C-alpha cutoff radius in Ångströms for radius/pocket graphs
+        (default ``15.0``).
+    :param c_alpha_max_neighbors: Maximum neighbors per C-alpha node (default ``24``).
+    :param atom_radius: Retained for backward-compatible API signatures (default ``5.0``).
+    :param atom_max_neighbors: Number of nearest heavy-atom neighbors per atom node
+        (default ``8``).
+    :param knn_only_graph: Use k-NN C-alpha edges in blind mode (default ``True``); set
+        ``False`` to build radius+cap C-alpha edges.
+    :param pocket_rec_graph: Explicit toggle for DiffDock-Pocket C-alpha radius+cap
+        graph construction. Defaults to ``None``, which automatically activates when
+        ``receptor.is_pocket_cropped`` is ``True``.
+    :return: ``ReceptorGraph`` holding static ``rec_edge_index`` and (when
+        ``receptor.all_atoms`` is ``True``) ``atom_edge_index`` and
+        ``atom_rec_edge_index``.
+    """
+    del atom_radius
+    use_pocket_rec = (
+        bool(receptor.is_pocket_cropped)
+        if pocket_rec_graph is None
+        else bool(pocket_rec_graph)
+    )
+
+    if use_pocket_rec or not knn_only_graph:
+        rec_edge_index = _build_radius_rec_edges(
+            receptor.ca_coords,
+            receptor_radius=receptor_radius,
+            c_alpha_max_neighbors=c_alpha_max_neighbors,
+        )
+    else:
         k_ca = int(c_alpha_max_neighbors) if c_alpha_max_neighbors else 32
         rec_edge_index = knn_graph(
             receptor.ca_coords, k=k_ca, loop=False, flow="source_to_target"
-        )
-    else:
-        max_ca = int(c_alpha_max_neighbors) if c_alpha_max_neighbors else 1000
-        rec_edge_index = radius_graph(
-            receptor.ca_coords,
-            r=receptor_radius,
-            loop=False,
-            max_num_neighbors=max_ca,
-            flow="source_to_target",
-            connect_isolated=True,
         )
 
     if not receptor.all_atoms:
@@ -634,21 +821,10 @@ def build_receptor_graph(
     assert receptor.atom_coords is not None
     assert receptor.atom_to_res_index is not None
 
-    if knn_only_graph:
-        k_atom = int(atom_max_neighbors) if atom_max_neighbors else 1000
-        atom_edge_index = knn_graph(
-            receptor.atom_coords, k=k_atom, loop=False, flow="source_to_target"
-        )
-    else:
-        max_atom = int(atom_max_neighbors) if atom_max_neighbors else 1000
-        atom_edge_index = radius_graph(
-            receptor.atom_coords,
-            r=atom_radius,
-            loop=False,
-            max_num_neighbors=max_atom,
-            flow="source_to_target",
-            connect_isolated=True,
-        )
+    k_atom = int(atom_max_neighbors) if atom_max_neighbors else (32 if use_pocket_rec else 1000)
+    atom_edge_index = knn_graph(
+        receptor.atom_coords, k=k_atom, loop=False, flow="source_to_target"
+    )
 
     atom_rec_edge_index = np.stack(
         [
@@ -1080,13 +1256,179 @@ def build_confidence_graph(
     )
 
 
+def build_all_atom_score_graph(
+    ligand: LigandData,
+    receptor: ReceptorData,
+    receptor_graph: ReceptorGraph,
+    lig_pos: np.ndarray,
+    tr_sigma: float,
+    *,
+    lig_max_radius: float = 5.0,
+    dynamic_max_cross: bool = True,
+    cross_max_distance: float = 80.0,
+    cross_cutoff_weight: float = 3.0,
+    cross_cutoff_bias: float = 20.0,
+    crop_beyond_cutoff: float | None = None,
+    max_lig_radius_neighbors: int = 32,
+    max_cross_neighbors: int = 10000,
+    max_tor_neighbors: int = 32,
+) -> AllAtomScoreStepGraph:
+    """
+    Construct all eager all-atom edges for one DiffDock-Pocket score diffusion step.
+
+    Combines the 6 all-atom edge sets (``lig``, ``rec``, ``atom``, ``lr``, ``la``,
+    ``ar``) with :func:`build_torsion_bond_graph` (``tor_bonds``, ``tor_bond_pos``,
+    ``tor_edge_index``) and dynamic ``tr_sigma`` cross-edge cutoff
+    (``tr_sigma * cross_cutoff_weight + cross_cutoff_bias``), matching
+    ``DiffDock-Pocket/models/all_atom_score_model.py`` verbatim (including empty
+    ``(2, 0)`` ``la_edge_index`` when the ligand is beyond ``lig_max_radius`` from
+    receptor atoms at high noise, and rigid ligands with 0 rotatable bonds).
+
+    :param ligand: Featurized ``LigandData``.
+    :param receptor: All-atom ``ReceptorData`` (typically pocket-cropped via
+        :func:`diffdock_mlx.featurization.protein.crop_receptor_to_pocket`).
+    :param receptor_graph: Static ``ReceptorGraph`` built from ``receptor``.
+    :param lig_pos: Current ligand heavy-atom coordinates in the receptor frame,
+        shape ``(N_lig, 3)``.
+    :param tr_sigma: Current translational noise level ``sigma_tr`` used to compute the
+        dynamic ``lr`` cross cutoff.
+    :param lig_max_radius: Radius cutoff in Ångströms for ``lig-lig`` radius edges,
+        ``la`` cross edges, and torsion bond neighborhood edges (default ``5.0``).
+    :param dynamic_max_cross: If ``True`` (default), compute ``lr`` cutoff dynamically
+        as ``tr_sigma * cross_cutoff_weight + cross_cutoff_bias``; else use
+        ``cross_max_distance``.
+    :param cross_max_distance: Static fallback ``lr`` cutoff in Ångströms when
+        ``dynamic_max_cross=False`` (default ``80.0``).
+    :param cross_cutoff_weight: Multiplier on ``tr_sigma`` for dynamic cross cutoff
+        (default ``3.0``).
+    :param cross_cutoff_bias: Additive offset in Ångströms for dynamic cross cutoff
+        (default ``20.0``).
+    :param crop_beyond_cutoff: Optional per-step dynamic receptor cropping bias in
+        Ångströms (default ``None``, since pocket receptors are pre-cropped).
+    :param max_lig_radius_neighbors: Max radius neighbors per ligand atom (default ``32``).
+    :param max_cross_neighbors: Max neighbors per ligand atom for ``lr`` / ``la``
+        bipartite radius searches (default ``10000``).
+    :param max_tor_neighbors: Max ligand atom neighbors per rotatable bond midpoint
+        (default ``32``).
+    :return: ``AllAtomScoreStepGraph`` containing all 6 all-atom edge sets plus
+        torsion bond graph arrays.
+    :raises ValueError: If ``receptor`` or ``receptor_graph`` lacks all-atom data.
+    """
+    if not receptor.all_atoms:
+        raise ValueError(
+            "build_all_atom_score_graph requires ReceptorData parsed with all_atoms=True"
+        )
+    if (
+        receptor_graph.atom_edge_index is None
+        or receptor_graph.atom_rec_edge_index is None
+    ):
+        raise ValueError(
+            "build_all_atom_score_graph requires ReceptorGraph built from an all_atoms ReceptorData"
+        )
+
+    pos_f32 = np.asarray(lig_pos, dtype=np.float32)
+
+    if crop_beyond_cutoff is not None:
+        crop_cutoff: float | None = (
+            float(tr_sigma) * float(cross_cutoff_weight) + float(crop_beyond_cutoff)
+        )
+        cropped = crop_beyond(
+            pos_f32, receptor, receptor_graph, crop_cutoff, all_atoms=True
+        )
+        rec_pos = cropped.ca_coords
+        rec_feats = cropped.residue_features
+        rec_edges = cropped.rec_edge_index
+        assert cropped.atom_coords is not None
+        assert cropped.atom_features is not None
+        assert cropped.atom_edge_index is not None
+        assert cropped.atom_rec_edge_index is not None
+        atom_pos = cropped.atom_coords
+        atom_feats = cropped.atom_features
+        atom_edges = cropped.atom_edge_index
+        ar_edges = cropped.atom_rec_edge_index
+        residues_to_keep = cropped.residues_to_keep
+        all_residues_kept = cropped.all_residues_kept
+    else:
+        crop_cutoff = None
+        assert receptor.atom_coords is not None
+        assert receptor.atom_features is not None
+        rec_pos = receptor.ca_coords
+        rec_feats = receptor.residue_features
+        rec_edges = receptor_graph.rec_edge_index
+        atom_pos = receptor.atom_coords
+        atom_feats = receptor.atom_features
+        atom_edges = receptor_graph.atom_edge_index
+        ar_edges = receptor_graph.atom_rec_edge_index
+        residues_to_keep = np.ones((receptor.num_residues,), dtype=bool)
+        all_residues_kept = True
+
+    lig_edge_index, lig_edge_attr = build_ligand_dynamic_edges(
+        ligand,
+        pos_f32,
+        lig_max_radius=lig_max_radius,
+        max_lig_radius_neighbors=max_lig_radius_neighbors,
+    )
+
+    cross_cutoff = compute_cross_cutoff(
+        tr_sigma,
+        dynamic_max_cross=dynamic_max_cross,
+        cross_max_distance=cross_max_distance,
+        cross_cutoff_weight=cross_cutoff_weight,
+        cross_cutoff_bias=cross_cutoff_bias,
+    )
+
+    lr_edge_index = radius(
+        x=rec_pos,
+        y=pos_f32,
+        r=cross_cutoff,
+        max_num_neighbors=max_cross_neighbors,
+    )
+    la_edge_index = radius(
+        x=atom_pos,
+        y=pos_f32,
+        r=lig_max_radius,
+        max_num_neighbors=max_cross_neighbors,
+    )
+
+    tor_bonds, tor_bond_pos, tor_edge_index = build_torsion_bond_graph(
+        ligand,
+        pos_f32,
+        lig_max_radius=lig_max_radius,
+        max_tor_neighbors=max_tor_neighbors,
+    )
+
+    return AllAtomScoreStepGraph(
+        lig_pos=pos_f32,
+        rec_pos=rec_pos,
+        rec_residue_features=rec_feats,
+        atom_pos=atom_pos,
+        atom_features=atom_feats,
+        residues_to_keep=residues_to_keep,
+        all_residues_kept=all_residues_kept,
+        lig_edge_index=lig_edge_index,
+        lig_edge_attr=lig_edge_attr,
+        rec_edge_index=rec_edges,
+        atom_edge_index=atom_edges,
+        lr_edge_index=lr_edge_index,
+        la_edge_index=la_edge_index,
+        ar_edge_index=ar_edges,
+        tor_bonds=tor_bonds,
+        tor_bond_pos=tor_bond_pos,
+        tor_edge_index=tor_edge_index,
+        cross_cutoff=cross_cutoff,
+        crop_cutoff=crop_cutoff,
+    )
+
+
 __all__ = [
     "EDGE_BUCKETS",
+    "AllAtomScoreStepGraph",
     "ConfidenceGraph",
     "CroppedReceptor",
     "PaddedEdges",
     "ReceptorGraph",
     "ScoreStepGraph",
+    "build_all_atom_score_graph",
     "build_confidence_graph",
     "build_ligand_dynamic_edges",
     "build_receptor_graph",

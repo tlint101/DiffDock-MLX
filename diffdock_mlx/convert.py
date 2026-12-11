@@ -13,17 +13,19 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
-import shutil
 import sys
 from collections.abc import Callable, Mapping
+from enum import Enum
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+import yaml
 from safetensors.numpy import save_file
 
-from diffdock_mlx.config import load_model_config
+from diffdock_mlx.config import ModelConfig, load_model_config
 
 _TOP_LEVEL_SEQUENTIALS = frozenset(
     {
@@ -36,6 +38,8 @@ _TOP_LEVEL_SEQUENTIALS = frozenset(
         "rot_final_layer",
         "final_edge_embedding",
         "tor_final_layer",
+        "sidechain_final_edge_embedding",
+        "sc_tor_final_layer",
         "atom_edge_embedding",
         "lr_edge_embedding",
         "ar_edge_embedding",
@@ -44,6 +48,13 @@ _TOP_LEVEL_SEQUENTIALS = frozenset(
         "atom_confidence_predictor",
         "affinity_predictor",
     }
+)
+
+_RIGID_SIDECHAIN_PREFIXES = (
+    "sidechain_final_edge_embedding.",
+    "sc_tor_bond_conv.",
+    "sc_tor_final_layer.",
+    "final_tp_sc_tor.",
 )
 
 _NON_PARAM_BUFFER_SUFFIXES = (
@@ -70,7 +81,12 @@ def _require_torch() -> Any:
 
 
 def is_stripped_pt_buffer(key: str) -> bool:
-    """Return ``True`` for PyTorch/e3nn buffers omitted from MLX safetensors weights."""
+    """
+    Return ``True`` for PyTorch/``e3nn`` buffers omitted from MLX safetensors weights.
+
+    :param key: Raw parameter or buffer key from a PyTorch ``state_dict``.
+    :return: ``True`` if ``key`` is a non-learned buffer that should be stripped.
+    """
     return (
         key.endswith(
             (
@@ -81,8 +97,24 @@ def is_stripped_pt_buffer(key: str) -> bool:
             )
         )
         or ".tp._compiled_main_left_right." in key
-        or key.startswith("final_tp_tor.")
+        or key.startswith(("final_tp_tor.", "final_tp_sc_tor."))
     )
+
+
+def is_unused_sidechain_key(key: str) -> bool:
+    """
+    Return ``True`` for unused flexible-sidechain tensors stripped on rigid conversion.
+
+    Matches the 14 learned tensors and 8 ``e3nn`` buffers belonging to the
+    flexible-sidechain branch (``sidechain_final_edge_embedding.*``,
+    ``sc_tor_bond_conv.*``, ``sc_tor_final_layer.*``, and ``final_tp_sc_tor.*``)
+    present in checkpoints trained with ``flexible_sidechains=True`` (e.g. OPIG
+    ``DD_Pocket_RL_score_model.pt``).
+
+    :param key: Raw parameter or buffer key from a PyTorch ``state_dict``.
+    :return: ``True`` if ``key`` belongs to the unused sidechain torsion branch.
+    """
+    return key.startswith(_RIGID_SIDECHAIN_PREFIXES)
 
 
 def pt_key_to_mlx_key(pt_key: str) -> str | None:
@@ -115,7 +147,9 @@ def _is_trainable_ema_key(key: str, tensor: Any) -> bool:
     """Match upstream ``[p for p in model.parameters() if p.requires_grad]``."""
     if key.endswith(_NON_PARAM_BUFFER_SUFFIXES):
         return False
-    if ".tp._compiled_main_left_right." in key or key.startswith("final_tp_tor."):
+    if ".tp._compiled_main_left_right." in key or key.startswith(
+        ("final_tp_tor.", "final_tp_sc_tor.")
+    ):
         return False
     return not (key.endswith(".tp.weight") and int(tensor.numel()) == 0)
 
@@ -205,11 +239,24 @@ def remap_state_dict(
     pt_state: Mapping[str, Any],
     key_map_fn: Callable[[str], str | None] = pt_key_to_mlx_key,
     tp_perm_map: Mapping[str, np.ndarray] | None = None,
+    *,
+    strip_sidechain: bool = False,
 ) -> dict[str, np.ndarray]:
-    """Convert PyTorch tensors into contiguous FP32 NumPy arrays keyed for MLX."""
+    """
+    Convert PyTorch tensors into contiguous FP32 NumPy arrays keyed for MLX.
+
+    :param pt_state: PyTorch ``state_dict`` mapping parameter names to tensors.
+    :param key_map_fn: Callable mapping PyTorch keys to MLX keys (or ``None`` to strip).
+    :param tp_perm_map: Optional tensor-product weight index permutation per MLX key.
+    :param strip_sidechain: When ``True``, strip unused flexible-sidechain tensors
+        (:func:`is_unused_sidechain_key`) for rigid all-atom pocket score models.
+    :return: Dictionary mapping MLX parameter keys to contiguous FP32 NumPy arrays.
+    """
     out: dict[str, np.ndarray] = {}
     for pt_key, tensor in pt_state.items():
         if pt_key.endswith(".num_batches_tracked"):
+            continue
+        if strip_sidechain and is_unused_sidechain_key(pt_key):
             continue
         mlx_key = key_map_fn(pt_key)
         if mlx_key is None:
@@ -225,13 +272,101 @@ def remap_state_dict(
     return out
 
 
+def _is_all_atoms_config(params: Mapping[str, Any]) -> bool:
+    """Return ``True`` when ``params`` specifies an all-atom model (``all_atoms`` / ``all_atom``)."""
+    raw_all_atoms = params.get("all_atoms")
+    if raw_all_atoms is not None:
+        return bool(raw_all_atoms)
+    return bool(params.get("all_atom", False))
+
+
+def _sanitize_yaml_key(key: Any) -> Any:
+    """Convert a YAML mapping key into a ``yaml.safe_dump``-compatible scalar."""
+    if key is None or isinstance(key, bool):
+        return key
+    if isinstance(key, Enum):
+        return _sanitize_yaml_key(key.value)
+    if isinstance(key, np.generic):
+        return _sanitize_yaml_key(key.item())
+    if isinstance(key, (str, int, float)):
+        return key
+    if isinstance(key, os.PathLike):
+        return str(os.fspath(key))
+    return str(key)
+
+
+def sanitize_yaml_data(value: Any) -> Any:
+    """
+    Recursively convert Python/NumPy/Path values into ``yaml.safe_dump``-safe primitives.
+
+    Converts ``tuple`` / ``set`` / ``frozenset`` / ``np.ndarray`` to ``list``,
+    ``os.PathLike`` to ``str``, ``np.generic`` scalars to native Python scalars,
+    and ``Enum`` values to their underlying primitives so exported
+    ``model_parameters.yml`` files never contain unsafe ``!!python/*`` YAML tags.
+
+    :param value: Arbitrary value loaded from an upstream ``model_parameters.yml``.
+    :return: Pure primitive/container value safe for ``yaml.safe_dump`` and ``yaml.safe_load``.
+    """
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, Enum):
+        return sanitize_yaml_data(value.value)
+    if isinstance(value, np.generic):
+        return sanitize_yaml_data(value.item())
+    if isinstance(value, np.ndarray):
+        return [sanitize_yaml_data(item) for item in value.tolist()]
+    if isinstance(value, os.PathLike):
+        return str(os.fspath(value))
+    if isinstance(value, (int, float, str)):
+        return value
+    if isinstance(value, Mapping):
+        return {_sanitize_yaml_key(k): sanitize_yaml_data(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [sanitize_yaml_data(item) for item in value]
+    if isinstance(value, (set, frozenset)):
+        return [sanitize_yaml_data(item) for item in sorted(value, key=repr)]
+    if isinstance(value, (bytes, bytearray)):
+        return value.decode("utf-8", errors="replace")
+    return str(value)
+
+
+def _write_sanitized_model_config(raw_params: Mapping[str, Any], out_path: Path) -> ModelConfig:
+    """
+    Serialize ``raw_params`` via ``yaml.safe_dump`` and verify safe YAML round-trip loading.
+
+    :param raw_params: Mapping of model hyperparameters to serialize.
+    :param out_path: Destination ``model_parameters.yml`` file path.
+    :return: Round-trip verified :class:`ModelConfig` loaded with ``allow_unsafe_yaml=False``.
+    """
+    sanitized = sanitize_yaml_data(dict(raw_params))
+    dumped = yaml.safe_dump(sanitized, sort_keys=True)
+    out_path.write_text(dumped, encoding="utf-8")
+    return load_model_config(out_path, allow_unsafe_yaml=False)
+
+
 def detect_model_role(
     params: Mapping[str, Any],
     *,
     role: str = "auto",
     pt_state: Mapping[str, Any] | None = None,
 ) -> str:
-    """Resolve checkpoint role as ``"score"`` or ``"confidence"``."""
+    """
+    Resolve checkpoint role as ``"score"`` or ``"confidence"``.
+
+    When ``role == "auto"``, inspects ``pt_state`` keys first
+    (``confidence_predictor.*`` vs. ``tr_final_layer.*`` / ``rot_final_layer.*`` /
+    ``final_conv.*``) and falls back to explicit confidence config keys
+    (``confidence_mode``, ``rmsd_classification_cutoff``,
+    ``sc_rmsd_classification_cutoff``, ``rmsd_prediction``) so all-atom pocket
+    score models (``all_atoms=True`` / ``all_atom=True``) are never misclassified
+    as confidence models.
+
+    :param params: Parsed ``model_parameters.yml`` mapping or :class:`ModelConfig`.
+    :param role: Explicit role override (``"auto"``, ``"score"``, or ``"confidence"``).
+    :param pt_state: Optional PyTorch ``state_dict`` mapping for key-based role detection.
+    :return: Resolved role string (``"score"`` or ``"confidence"``).
+    :raises ValueError: If ``role`` is not one of ``"auto"``, ``"score"``, or ``"confidence"``.
+    """
     role_norm = role.strip().lower()
     if role_norm in ("score", "confidence"):
         return role_norm
@@ -248,28 +383,45 @@ def detect_model_role(
         return "confidence"
     if (
         params.get("rmsd_classification_cutoff") is not None
+        or params.get("sc_rmsd_classification_cutoff") is not None
         or bool(params.get("rmsd_prediction", False))
-        or (bool(params.get("all_atoms", False)) and params.get("num_prot_emb_layers") is None)
     ):
         return "confidence"
     return "score"
 
 
 def _validate_supported_config(params: Mapping[str, Any], role: str) -> None:
-    if bool(params.get("include_miscellaneous_atoms", False)):
-        raise ValueError("Unsupported DiffDock config flag: include_miscellaneous_atoms=True")
+    """
+    Validate that ``params`` uses only model flags supported by DiffDock-MLX.
+
+    Permits rigid all-atom pocket score models (``all_atoms=True`` / ``all_atom=True``
+    with ``flexible_sidechains=False`` and ``sidechain_loss_weight == 0``), including
+    ``include_miscellaneous_atoms=True`` for all-atom models, while rejecting
+    coarse-grained ``include_miscellaneous_atoms=True``, flexible-sidechain score
+    configs, backbone prediction heads, ``parallel != 1``, and ``affinity_prediction=True``.
+
+    :param params: Parsed ``model_parameters.yml`` mapping or :class:`ModelConfig`.
+    :param role: Resolved checkpoint role (``"score"`` or ``"confidence"``).
+    :raises ValueError: If ``params`` enables an unsupported upstream architecture flag.
+    """
+    is_all_atoms = _is_all_atoms_config(params)
+    if bool(params.get("include_miscellaneous_atoms", False)) and not is_all_atoms:
+        raise ValueError(
+            "Unsupported DiffDock config flag: include_miscellaneous_atoms=True "
+            "(only supported for all_atoms=True models)."
+        )
+    if int(params.get("parallel", 1)) != 1:
+        raise ValueError(
+            f"Unsupported {role} config: parallel={params.get('parallel')} (only 1 supported)"
+        )
     if role == "confidence":
-        if int(params.get("parallel", 1)) != 1:
-            raise ValueError(
-                f"Unsupported confidence config: parallel={params.get('parallel')} (only 1 supported)"
-            )
         if bool(params.get("affinity_prediction", False)):
             raise ValueError("Unsupported confidence config flag: affinity_prediction=True")
     else:
-        if bool(params.get("all_atoms", False)):
+        if bool(params.get("flexible_sidechains", False)):
             raise ValueError(
-                "Score model with all_atoms=True (AAModel) is not supported; "
-                "DiffDock-L score checkpoints use coarse-grained CGModel (all_atoms=False)."
+                "Unsupported score config flag: flexible_sidechains=True "
+                "(only rigid score models are supported)."
             )
         if (
             float(params.get("sidechain_loss_weight", 0.0) or 0.0) > 0.0
@@ -327,7 +479,9 @@ def convert_single_checkpoint(
     if not cfg_file.is_file():
         raise FileNotFoundError(f"Model config file not found: {cfg_file}")
 
-    params = load_model_config(cfg_file, allow_unsafe_yaml=allow_unsafe_pickle)
+    raw_params = load_model_config(cfg_file, allow_unsafe_yaml=allow_unsafe_pickle)
+    sanitized_raw = sanitize_yaml_data(raw_params.raw)
+    params = ModelConfig.from_dict(sanitized_raw)
     raw_ckpt = torch.load(
         str(pt_file),
         map_location="cpu",
@@ -337,39 +491,61 @@ def convert_single_checkpoint(
     resolved_role = detect_model_role(params, role=role, pt_state=pt_state)
     _validate_supported_config(params, resolved_role)
 
-    if model_cls is None:
-        if resolved_role == "score":
-            from diffdock_mlx.nn.score_model import DiffDockScoreModel
+    is_all_atoms = _is_all_atoms_config(params)
+    if model_cls is not None:
+        model_class_name = model_cls.__name__
+    elif resolved_role == "score":
+        model_class_name = (
+            "DiffDockAllAtomScoreModel" if is_all_atoms else "DiffDockScoreModel"
+        )
+    else:
+        model_class_name = "DiffDockConfidenceModel"
 
-            model_cls = DiffDockScoreModel
-        else:
-            from diffdock_mlx.nn.confidence_model import DiffDockConfidenceModel
-
-            model_cls = DiffDockConfidenceModel
-
-    mlx_arrays = remap_state_dict(pt_state, key_map_fn=key_map_fn, tp_perm_map=tp_perm_map)
+    strip_sidechain = resolved_role == "score" and is_all_atoms
+    mlx_arrays = remap_state_dict(
+        pt_state,
+        key_map_fn=key_map_fn,
+        tp_perm_map=tp_perm_map,
+        strip_sidechain=strip_sidechain,
+    )
 
     dst_dir.mkdir(parents=True, exist_ok=True)
     st_path = dst_dir / "model.safetensors"
     save_file(mlx_arrays, str(st_path))
 
     dst_cfg = dst_dir / "model_parameters.yml"
-    if cfg_file.resolve() != dst_cfg.resolve():
-        shutil.copy2(cfg_file, dst_cfg)
+    verified_params = _write_sanitized_model_config(sanitized_raw, dst_cfg)
 
     if verify_mlx:
         import mlx.core as mx
 
-        model = model_cls.from_config(params)
+        if model_cls is None:
+            if resolved_role == "score":
+                if is_all_atoms:
+                    from diffdock_mlx.nn.pocket_score_model import DiffDockAllAtomScoreModel
+
+                    model_cls = DiffDockAllAtomScoreModel
+                else:
+                    from diffdock_mlx.nn.score_model import DiffDockScoreModel
+
+                    model_cls = DiffDockScoreModel
+            else:
+                from diffdock_mlx.nn.confidence_model import DiffDockConfidenceModel
+
+                model_cls = DiffDockConfidenceModel
+
+        model = model_cls.from_config(verified_params)
         loaded = mx.load(str(st_path))
         if not isinstance(loaded, dict):
-            raise TypeError(f"Unexpected mx.load result type: {type(loaded).__name__}")
+            raise TypeError(
+                f"Unexpected mx.load result type: {loaded.__class__.__name__}"
+            )
         model.load_weights(list(loaded.items()), strict=True)
         model.eval()
 
     meta: dict[str, Any] = {
         "source_ckpt": pt_file.name,
-        "model_class": model_cls.__name__,
+        "model_class": model_class_name,
         "role": resolved_role,
         "num_tensors": len(mlx_arrays),
         "num_params": int(sum(arr.size for arr in mlx_arrays.values())),
@@ -409,17 +585,23 @@ def convert_workdir(
     verify_mlx: bool = True,
 ) -> dict[str, dict[str, Any]]:
     """
-    Convert a paired ``score_model/`` + ``confidence_model/`` PyTorch workdir.
+    Convert a ``score_model/`` (+ optional ``confidence_model/``) PyTorch workdir.
 
-    :param workdir: Root directory containing ``score_model/`` and ``confidence_model/``.
+    When ``confidence_model/`` is absent (e.g. score-only ``oxpig/RLDiff`` bundles)
+    and ``confidence_ckpt`` is ``None``, converts ``score_model/`` cleanly and
+    returns a score-only manifest dictionary ``{"score_model": ...}``.
+
+    :param workdir: Root directory containing ``score_model/`` and optional ``confidence_model/``.
     :param out_dir: Output root directory for converted MLX bundles.
     :param score_ckpt: Optional explicit score checkpoint filename inside ``score_model/``.
     :param confidence_ckpt: Optional explicit confidence checkpoint filename inside ``confidence_model/``.
     :param use_ema: Apply ``ema_weights`` from wrapped checkpoints when present.
     :param allow_unsafe_pickle: Allow ``weights_only=False`` and ``yaml.full_load``.
     :param verify_mlx: If ``True``, strict-load converted weights in MLX for verification.
-    :return: Dictionary mapping ``"score_model"`` and ``"confidence_model"`` to manifest dicts.
-    :raises FileNotFoundError: If required subdirectories or checkpoints cannot be found.
+    :return: Dictionary mapping ``"score_model"`` (and ``"confidence_model"`` when present)
+        to manifest dicts.
+    :raises FileNotFoundError: If ``score_model/``, an explicitly requested
+        ``confidence_model/``, or required checkpoints cannot be found.
     """
     _require_torch()
     src_root = Path(workdir).expanduser()
@@ -429,18 +611,23 @@ def convert_workdir(
     conf_src_dir = src_root / "confidence_model"
     if not score_src_dir.is_dir():
         raise FileNotFoundError(f"Missing score_model/ directory under {src_root}")
-    if not conf_src_dir.is_dir():
-        raise FileNotFoundError(f"Missing confidence_model/ directory under {src_root}")
+    has_conf_dir = conf_src_dir.is_dir()
+    if not has_conf_dir and confidence_ckpt is not None:
+        raise FileNotFoundError(
+            f"Missing confidence_model/ directory under {src_root} "
+            f"(requested confidence_ckpt={confidence_ckpt!r})."
+        )
 
     score_pt = _find_checkpoint(
         score_src_dir,
         score_ckpt,
-        ("best_ema_inference_epoch_model.pt", "best_ema_model.pt", "best_model.pt", "last_model.pt"),
-    )
-    conf_pt = _find_checkpoint(
-        conf_src_dir,
-        confidence_ckpt,
-        ("best_model_epoch75.pt", "best_model.pt", "last_model.pt"),
+        (
+            "best_ema_inference_epoch_model.pt",
+            "best_ema_model.pt",
+            "DD_Pocket_RL_score_model.pt",
+            "best_model.pt",
+            "last_model.pt",
+        ),
     )
 
     _, score_meta = convert_single_checkpoint(
@@ -452,16 +639,26 @@ def convert_workdir(
         allow_unsafe_pickle=allow_unsafe_pickle,
         verify_mlx=verify_mlx,
     )
-    _, conf_meta = convert_single_checkpoint(
-        conf_pt,
-        conf_src_dir / "model_parameters.yml",
-        dst_root / "confidence_model",
-        role="confidence",
-        use_ema=use_ema,
-        allow_unsafe_pickle=allow_unsafe_pickle,
-        verify_mlx=verify_mlx,
-    )
-    return {"score_model": score_meta, "confidence_model": conf_meta}
+    results: dict[str, dict[str, Any]] = {"score_model": score_meta}
+
+    if has_conf_dir:
+        conf_pt = _find_checkpoint(
+            conf_src_dir,
+            confidence_ckpt,
+            ("best_model_epoch75.pt", "best_model.pt", "last_model.pt"),
+        )
+        _, conf_meta = convert_single_checkpoint(
+            conf_pt,
+            conf_src_dir / "model_parameters.yml",
+            dst_root / "confidence_model",
+            role="confidence",
+            use_ema=use_ema,
+            allow_unsafe_pickle=allow_unsafe_pickle,
+            verify_mlx=verify_mlx,
+        )
+        results["confidence_model"] = conf_meta
+
+    return results
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -476,7 +673,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--workdir",
         type=Path,
         default=None,
-        help="Batch mode: directory containing score_model/ and confidence_model/ subdirectories.",
+        help=(
+            "Batch mode: directory containing score_model/ and optional "
+            "confidence_model/ subdirectories."
+        ),
     )
     parser.add_argument(
         "--ckpt",
@@ -597,9 +797,11 @@ __all__ = [
     "detect_model_role",
     "extract_state_dict",
     "is_stripped_pt_buffer",
+    "is_unused_sidechain_key",
     "main",
     "pt_key_to_mlx_key",
     "remap_state_dict",
+    "sanitize_yaml_data",
     "sha256_file",
 ]
 

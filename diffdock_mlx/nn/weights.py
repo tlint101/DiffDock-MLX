@@ -5,7 +5,9 @@ MLX runtime module: never imports PyTorch.
 
 from __future__ import annotations
 
+import inspect
 import os
+import re
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -23,6 +25,15 @@ DOWNLOAD_DIR_ENV_VAR = "DIFFDOCK_MLX_DOWNLOAD_DIR"
 DEFAULT_DOWNLOAD_DIR = Path("models")
 
 _HF_ALLOW_PATTERNS = ["*.safetensors", "*.yml", "*.yaml", "*.json"]
+_HF_BLIND_ALLOW_PATTERNS = [
+    "score_model/*",
+    "confidence_model/*",
+    "*.yml",
+    "*.yaml",
+    "*.json",
+]
+_HF_BLIND_IGNORE_PATTERNS = ["pocket/**"]
+_HF_POCKET_ALLOW_PATTERNS = ["pocket/**"]
 
 _UPSTREAM_LEGACY_SCORE_DIRS = frozenset(
     {"./workdir/v1.1/score_model", "workdir/v1.1/score_model"}
@@ -123,26 +134,142 @@ def _normalize_optional_path(raw: Any, legacy_defaults: frozenset[str]) -> Path 
     return p
 
 
+def _get_docking_type(cfg: Any) -> str:
+    """Resolve normalized docking type (``"blind"`` or ``"pocket"``) from ``cfg``."""
+    raw = _cfg_get(cfg, "type", "blind")
+    docking_type = str(raw if raw is not None else "blind").strip().lower() or "blind"
+    if docking_type not in ("blind", "pocket"):
+        raise ValueError(
+            f"Unsupported docking type {docking_type!r}; expected 'blind' or 'pocket'."
+        )
+    return docking_type
+
+
+def _repo_id_slug(repo_id: str) -> str:
+    """Convert a Hugging Face ``repo_id`` into a safe single-segment directory name."""
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "__", repo_id.strip())
+    cleaned = re.sub(r"\.{2,}", "_", cleaned).strip("._-")
+    if not cleaned:
+        raise ValueError(f"Invalid Hugging Face repo ID: {repo_id!r}")
+    return cleaned
+
+
+def _resolve_pocket_bundle_dirs(
+    root: Path,
+    *,
+    require_confidence: bool,
+    allow_flat_root: bool = True,
+) -> tuple[Path | None, Path | None]:
+    """
+    Locate ``(score_dir, confidence_dir)`` inside a pocket bundle or snapshot root.
+
+    Checks ``<root>/pocket/score_model`` first, then (when ``allow_flat_root=True``)
+    ``<root>/score_model`` and ``<root>`` itself as a direct leaf. Missing
+    ``confidence_model/`` directories return ``None`` cleanly.
+
+    :param root: Candidate bundle or snapshot directory.
+    :param require_confidence: Whether to also look for a companion ``confidence_model/``.
+    :param allow_flat_root: When ``False`` (used for the shared default download root
+        ``models/``), only inspect the ``pocket/`` subdirectory so blind
+        ``models/score_model/`` is never mistaken for a pocket model.
+    :return: Pair ``(score_dir, conf_dir)`` where either element may be ``None``.
+    """
+    nested_score = root / "pocket" / "score_model"
+    if _is_model_leaf_dir(nested_score):
+        nested_conf = root / "pocket" / "confidence_model"
+        conf_dir = (
+            nested_conf if (require_confidence and _is_model_leaf_dir(nested_conf)) else None
+        )
+        return nested_score, conf_dir
+
+    if not allow_flat_root:
+        return None, None
+
+    flat_score = root / "score_model"
+    if _is_model_leaf_dir(flat_score):
+        flat_conf = root / "confidence_model"
+        conf_dir = flat_conf if (require_confidence and _is_model_leaf_dir(flat_conf)) else None
+        return flat_score, conf_dir
+
+    if _is_model_leaf_dir(root):
+        return root, None
+
+    return None, None
+
+
 def _download_hf_snapshot(
-    repo_id: str, revision: str, *, local_dir: Path | None = None
+    repo_id: str,
+    revision: str,
+    *,
+    local_dir: Path | None = None,
+    docking_type: str = "blind",
+    allow_patterns: list[str] | None = None,
+    ignore_patterns: list[str] | None = None,
 ) -> Path:
-    if not repo_id.strip():
+    """
+    Download scoped model weight artifacts from Hugging Face Hub into ``local_dir``.
+
+    Scoping rules when ``allow_patterns`` is omitted:
+      - ``docking_type == "blind"``: downloads only blind root artifacts
+        (``score_model/*``, ``confidence_model/*``, ``*.yml``, ``*.yaml``, ``*.json``)
+        with ``ignore_patterns=["pocket/**"]`` so pocket checkpoints are never fetched.
+      - ``docking_type == "pocket"`` on :data:`DEFAULT_HF_REPO_ID`: downloads only
+        ``pocket/**`` into ``local_dir`` (landing at ``<download_dir>/pocket/``).
+      - ``docking_type == "pocket"`` on a custom ``repo_id``: downloads
+        ``*.safetensors`` / YAML / JSON files into the isolated pocket target directory.
+
+    :param repo_id: Hugging Face Hub repository identifier.
+    :param revision: Branch, tag, or commit SHA to download.
+    :param local_dir: Local destination directory (defaults to :data:`DEFAULT_DOWNLOAD_DIR`).
+    :param docking_type: Normalized docking mode (``"blind"`` or ``"pocket"``).
+    :param allow_patterns: Optional explicit ``snapshot_download`` ``allow_patterns`` override.
+    :param ignore_patterns: Optional explicit ``snapshot_download`` ``ignore_patterns`` override.
+    :return: Local snapshot root :class:`Path`.
+    :raises ValueError: If ``repo_id`` is empty or ``docking_type`` is invalid.
+    """
+    repo_clean = repo_id.strip()
+    if not repo_clean:
         raise ValueError(
             "Hugging Face repo ID must be a non-empty string. "
             f"Pass --hf_repo_id or set {HF_REPO_ENV_VAR}."
+        )
+    mode = str(docking_type or "blind").strip().lower()
+    if mode not in ("blind", "pocket"):
+        raise ValueError(
+            f"Unsupported docking type {docking_type!r}; expected 'blind' or 'pocket'."
+        )
+
+    if allow_patterns is not None:
+        eff_allow = list(allow_patterns)
+        eff_ignore = list(ignore_patterns) if ignore_patterns is not None else None
+    elif mode == "pocket":
+        if repo_clean == DEFAULT_HF_REPO_ID:
+            eff_allow = list(_HF_POCKET_ALLOW_PATTERNS)
+        else:
+            eff_allow = list(_HF_ALLOW_PATTERNS)
+        eff_ignore = list(ignore_patterns) if ignore_patterns is not None else None
+    else:
+        eff_allow = list(_HF_BLIND_ALLOW_PATTERNS)
+        eff_ignore = (
+            list(_HF_BLIND_IGNORE_PATTERNS)
+            if ignore_patterns is None
+            else list(ignore_patterns)
         )
 
     from huggingface_hub import snapshot_download
 
     target_dir = local_dir if local_dir is not None else DEFAULT_DOWNLOAD_DIR
     target_dir.mkdir(parents=True, exist_ok=True)
-    snapshot_path = snapshot_download(
-        repo_id=repo_id,
-        revision=revision,
-        allow_patterns=_HF_ALLOW_PATTERNS,
-        local_dir=str(target_dir),
-        local_files_only=_is_offline_mode(),
-    )
+    dl_kwargs: dict[str, Any] = {
+        "repo_id": repo_clean,
+        "revision": revision,
+        "allow_patterns": eff_allow,
+        "local_dir": str(target_dir),
+        "local_files_only": _is_offline_mode(),
+    }
+    if eff_ignore is not None:
+        dl_kwargs["ignore_patterns"] = eff_ignore
+    snapshot_path = snapshot_download(**dl_kwargs)
     return Path(snapshot_path)
 
 
@@ -152,24 +279,32 @@ def resolve_model_dirs(
     """
     Resolve ``(score_model_dir, confidence_model_dir)`` from local paths or HF Hub.
 
+    Respects ``cfg.type`` (``"blind"`` default or ``"pocket"``):
+
     Resolution priority:
       1. Explicit ``score_model_dir`` / ``confidence_model_dir`` on ``cfg``.
-      2. Explicit ``model_dir`` bundle directory (containing ``score_model/`` and
-         ``confidence_model/`` subdirectories, or a direct score leaf directory).
+      2. Explicit ``model_dir`` bundle directory (checking ``pocket/score_model/``
+         first in pocket mode, then ``score_model/`` or direct leaf).
       3. ``download_dir`` (``cfg.download_dir`` / ``DIFFDOCK_MLX_DOWNLOAD_DIR``, defaulting to
-         ``./models``): reuses already-populated ``score_model/`` / ``confidence_model/``
-         leaves with zero network calls, otherwise downloads from HF Hub directly into
-         ``local_dir=download_dir`` using ``cfg.hf_repo_id`` / ``DIFFDOCK_MLX_HF_REPO`` and
-         ``cfg.hf_revision`` / ``DIFFDOCK_MLX_HF_REVISION`` (honoring ``HF_HUB_OFFLINE=1``
-         and never writing to ``~/.cache/huggingface/hub/``).
+         ``./models``):
+         - For ``type == "blind"``: reuses local ``<download_dir>/{score_model,confidence_model}``
+           with zero network calls, otherwise downloads blind-only artifacts from HF Hub
+           (``ignore_patterns=["pocket/**"]``).
+         - For ``type == "pocket"``: reuses local ``<download_dir>/pocket/{score_model,confidence_model}``
+           (or an isolated ``<download_dir>/pocket/<repo_slug>/`` directory for custom
+           ``hf_repo_id`` repositories so blind ``models/score_model/`` is never clobbered),
+           downloading only ``pocket/**`` from :data:`DEFAULT_HF_REPO_ID` when absent.
+           If ``confidence_model/`` is absent in pocket mode and no explicit
+           ``confidence_model_dir`` was provided, returns ``(validated_score, None)`` cleanly.
 
     :param cfg: Optional ``InferenceConfig`` or mapping containing model path/HF overrides.
     :param require_confidence: When ``False``, skip confidence directory lookup and validation
         and return ``(score_dir, None)``.
     :return: Validated ``(score_model_dir, confidence_model_dir)`` tuple.
     :raises FileNotFoundError: If a resolved directory or required weight/config file is missing.
-    :raises ValueError: If the resolved Hugging Face repo ID is empty.
+    :raises ValueError: If ``cfg.type`` is unsupported or the resolved HF repo ID is empty.
     """
+    docking_type = _get_docking_type(cfg)
     score_dir = _normalize_optional_path(
         _cfg_get(cfg, "score_model_dir"), _UPSTREAM_LEGACY_SCORE_DIRS
     )
@@ -185,53 +320,171 @@ def resolve_model_dirs(
     )
     target_download_dir = resolve_download_dir(cfg)
 
-    if bundle_dir is not None:
-        if not bundle_dir.exists():
-            raise FileNotFoundError(
-                f"Specified --model_dir does not exist: {bundle_dir}. "
-                "Convert checkpoints first via `diffdock-mlx-convert` or omit --model_dir to "
-                "use Hugging Face Hub."
+    if docking_type == "blind":
+        if bundle_dir is not None:
+            if not bundle_dir.exists():
+                raise FileNotFoundError(
+                    f"Specified --model_dir does not exist: {bundle_dir}. "
+                    "Convert checkpoints first via `diffdock-mlx-convert` or omit --model_dir to "
+                    "use Hugging Face Hub."
+                )
+            if score_dir is None:
+                candidate_score = bundle_dir / "score_model"
+                if candidate_score.is_dir():
+                    score_dir = candidate_score
+                elif _is_model_leaf_dir(bundle_dir):
+                    score_dir = bundle_dir
+                else:
+                    score_dir = candidate_score
+            if require_confidence and conf_dir is None:
+                candidate_conf = bundle_dir / "confidence_model"
+                if candidate_conf.is_dir() or not _is_model_leaf_dir(bundle_dir):
+                    conf_dir = candidate_conf
+
+        if score_dir is None and _is_model_leaf_dir(target_download_dir / "score_model"):
+            score_dir = target_download_dir / "score_model"
+        if (
+            require_confidence
+            and conf_dir is None
+            and _is_model_leaf_dir(target_download_dir / "confidence_model")
+        ):
+            conf_dir = target_download_dir / "confidence_model"
+
+        if score_dir is None or (require_confidence and conf_dir is None):
+            repo_id = (
+                _cfg_get(cfg, "hf_repo_id")
+                or os.environ.get(HF_REPO_ENV_VAR)
+                or DEFAULT_HF_REPO_ID
             )
+            revision = (
+                _cfg_get(cfg, "hf_revision")
+                or os.environ.get(HF_REVISION_ENV_VAR)
+                or DEFAULT_HF_REVISION
+            )
+            snap_root = _download_hf_snapshot(
+                str(repo_id),
+                str(revision),
+                local_dir=target_download_dir,
+                docking_type="blind",
+            )
+            if score_dir is None:
+                score_dir = snap_root / "score_model"
+            if require_confidence and conf_dir is None:
+                conf_dir = snap_root / "confidence_model"
+    else:
+        # Pocket mode: confidence_model/ is optional unless explicitly requested
+        if bundle_dir is not None:
+            if not bundle_dir.exists():
+                raise FileNotFoundError(
+                    f"Specified --model_dir does not exist: {bundle_dir}. "
+                    "Convert checkpoints first via `diffdock-mlx-convert` or omit --model_dir to "
+                    "use Hugging Face Hub."
+                )
+            if score_dir is None:
+                if (bundle_dir / "pocket" / "score_model").is_dir():
+                    score_dir = bundle_dir / "pocket" / "score_model"
+                    if require_confidence and conf_dir is None:
+                        cand_conf = bundle_dir / "pocket" / "confidence_model"
+                        if _is_model_leaf_dir(cand_conf):
+                            conf_dir = cand_conf
+                elif (bundle_dir / "score_model").is_dir():
+                    score_dir = bundle_dir / "score_model"
+                    if require_confidence and conf_dir is None:
+                        cand_conf = bundle_dir / "confidence_model"
+                        if _is_model_leaf_dir(cand_conf):
+                            conf_dir = cand_conf
+                elif _is_model_leaf_dir(bundle_dir):
+                    score_dir = bundle_dir
+                else:
+                    score_dir = bundle_dir / "score_model"
+            elif require_confidence and conf_dir is None:
+                for cand_conf in (
+                    bundle_dir / "pocket" / "confidence_model",
+                    bundle_dir / "confidence_model",
+                ):
+                    if _is_model_leaf_dir(cand_conf):
+                        conf_dir = cand_conf
+                        break
+
         if score_dir is None:
-            candidate_score = bundle_dir / "score_model"
-            if candidate_score.is_dir():
-                score_dir = candidate_score
-            elif _is_model_leaf_dir(bundle_dir):
-                score_dir = bundle_dir
+            repo_id = str(
+                _cfg_get(cfg, "hf_repo_id")
+                or os.environ.get(HF_REPO_ENV_VAR)
+                or DEFAULT_HF_REPO_ID
+            ).strip()
+            revision = str(
+                _cfg_get(cfg, "hf_revision")
+                or os.environ.get(HF_REVISION_ENV_VAR)
+                or DEFAULT_HF_REVISION
+            )
+            is_custom_repo = bool(repo_id) and repo_id != DEFAULT_HF_REPO_ID
+
+            if not is_custom_repo:
+                pocket_local_root = target_download_dir / "pocket"
+                local_score, local_conf = _resolve_pocket_bundle_dirs(
+                    pocket_local_root,
+                    require_confidence=require_confidence,
+                    allow_flat_root=True,
+                )
+                if local_score is not None:
+                    score_dir = local_score
+                    if require_confidence and conf_dir is None:
+                        conf_dir = local_conf
+                else:
+                    snap_root = _download_hf_snapshot(
+                        repo_id,
+                        revision,
+                        local_dir=target_download_dir,
+                        docking_type="pocket",
+                    )
+                    snap_score, snap_conf = _resolve_pocket_bundle_dirs(
+                        snap_root,
+                        require_confidence=require_confidence,
+                        allow_flat_root=(snap_root.name == "pocket"),
+                    )
+                    score_dir = (
+                        snap_score
+                        if snap_score is not None
+                        else (snap_root / "pocket" / "score_model")
+                    )
+                    if require_confidence and conf_dir is None:
+                        conf_dir = snap_conf
             else:
-                score_dir = candidate_score
-        if require_confidence and conf_dir is None:
-            candidate_conf = bundle_dir / "confidence_model"
-            if candidate_conf.is_dir() or not _is_model_leaf_dir(bundle_dir):
-                conf_dir = candidate_conf
-
-    if score_dir is None and _is_model_leaf_dir(target_download_dir / "score_model"):
-        score_dir = target_download_dir / "score_model"
-    if (
-        require_confidence
-        and conf_dir is None
-        and _is_model_leaf_dir(target_download_dir / "confidence_model")
-    ):
-        conf_dir = target_download_dir / "confidence_model"
-
-    if score_dir is None or (require_confidence and conf_dir is None):
-        repo_id = (
-            _cfg_get(cfg, "hf_repo_id")
-            or os.environ.get(HF_REPO_ENV_VAR)
-            or DEFAULT_HF_REPO_ID
-        )
-        revision = (
-            _cfg_get(cfg, "hf_revision")
-            or os.environ.get(HF_REVISION_ENV_VAR)
-            or DEFAULT_HF_REVISION
-        )
-        snap_root = _download_hf_snapshot(
-            str(repo_id), str(revision), local_dir=target_download_dir
-        )
-        if score_dir is None:
-            score_dir = snap_root / "score_model"
-        if require_confidence and conf_dir is None:
-            conf_dir = snap_root / "confidence_model"
+                custom_local_root = target_download_dir / "pocket" / _repo_id_slug(repo_id)
+                local_score, local_conf = _resolve_pocket_bundle_dirs(
+                    custom_local_root,
+                    require_confidence=require_confidence,
+                    allow_flat_root=True,
+                )
+                if local_score is not None:
+                    score_dir = local_score
+                    if require_confidence and conf_dir is None:
+                        conf_dir = local_conf
+                else:
+                    snap_root = _download_hf_snapshot(
+                        repo_id,
+                        revision,
+                        local_dir=custom_local_root,
+                        docking_type="pocket",
+                    )
+                    snap_score, snap_conf = _resolve_pocket_bundle_dirs(
+                        snap_root,
+                        require_confidence=require_confidence,
+                        allow_flat_root=True,
+                    )
+                    score_dir = (
+                        snap_score
+                        if snap_score is not None
+                        else (snap_root / "score_model")
+                    )
+                    if require_confidence and conf_dir is None:
+                        conf_dir = snap_conf
+        elif require_confidence and conf_dir is None and bundle_dir is None:
+            # Explicit score_model_dir without confidence_model_dir: reuse local pocket
+            # confidence only if already populated; never trigger network download.
+            default_pocket_conf = target_download_dir / "pocket" / "confidence_model"
+            if _is_model_leaf_dir(default_pocket_conf):
+                conf_dir = default_pocket_conf
 
     validated_score = _validate_model_dir(score_dir, "score_model")
     validated_conf = (
@@ -255,12 +508,31 @@ def load_model_parameters(model_dir: str | Path) -> ModelConfig:
     )
 
 
+def _instantiate_model(
+    model_cls: Any,
+    params: ModelConfig,
+    *,
+    use_custom_kernel: bool = True,
+) -> Any:
+    """Instantiate ``model_cls`` from ``params``, forwarding ``use_custom_kernel`` when supported."""
+    if hasattr(model_cls, "from_config"):
+        sig = inspect.signature(model_cls.from_config)
+        accepts_kernel = "use_custom_kernel" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+        if accepts_kernel:
+            return model_cls.from_config(params, use_custom_kernel=use_custom_kernel)
+        return model_cls.from_config(params)
+    return model_cls(params)
+
+
 def load_single_model(
     model_dir: str | Path,
-    model_cls: type[Any],
+    model_cls: Any,
     *,
     strict: bool = True,
     weights_filename: str = "model.safetensors",
+    use_custom_kernel: bool = True,
 ) -> tuple[Any, ModelConfig]:
     """
     Instantiate ``model_cls`` from ``model_parameters.yml``, load safetensors, and set ``eval()``.
@@ -269,6 +541,7 @@ def load_single_model(
     :param model_cls: Model class exposing ``from_config(params)`` (or accepting ``params``).
     :param strict: Whether to enforce exact weight-key matching in ``load_weights``.
     :param weights_filename: Safetensors filename inside ``model_dir``.
+    :param use_custom_kernel: Enable custom Metal tensor-product kernels in ``e3nn-mlx``.
     :return: Tuple ``(model, model_config)`` with ``model`` in ``eval()`` mode.
     :raises FileNotFoundError: If ``weights_filename`` does not exist in ``model_dir``.
     :raises TypeError: If loaded weights are not a tensor dictionary.
@@ -279,41 +552,165 @@ def load_single_model(
     if not st_path.is_file():
         raise FileNotFoundError(f"Missing safetensors weights file: {st_path}")
 
-    if hasattr(model_cls, "from_config"):
-        model = model_cls.from_config(params)
-    else:
-        model = model_cls(params)
+    model = _instantiate_model(model_cls, params, use_custom_kernel=use_custom_kernel)
 
     loaded = mx.load(str(st_path))
     if not isinstance(loaded, dict):
-        raise TypeError(f"Expected tensor dictionary in {st_path}, got {type(loaded).__name__}")
+        raise TypeError(
+            f"Expected tensor dictionary in {st_path}, got {loaded.__class__.__name__}"
+        )
     model.load_weights(list(loaded.items()), strict=strict)
     model.eval()
     return model, params
 
 
+def _validate_score_docking_type(
+    score_params: ModelConfig,
+    score_dir: Path,
+    docking_type: str,
+) -> None:
+    """Guard against blind/pocket configuration mismatches on the loaded score model."""
+    mode = str(docking_type).strip().lower()
+    if mode not in ("blind", "pocket"):
+        raise ValueError(
+            f"Unsupported docking type {docking_type!r}; expected 'blind' or 'pocket'."
+        )
+    if mode == "pocket":
+        if not score_params.all_atoms:
+            raise ValueError(
+                f"Docking type 'pocket' requires an all-atom pocket score model "
+                f"(all_atoms=True), but {score_dir} has all_atoms=False (blind CGModel). "
+                "Pass --type blind or point to a pocket score model."
+            )
+    else:
+        if score_params.all_atoms or score_params.pocket_reduction:
+            raise ValueError(
+                f"Docking type 'blind' requires a coarse-grained blind score model "
+                f"(all_atoms=False, pocket_reduction=False), but {score_dir} has "
+                f"all_atoms={score_params.all_atoms}, "
+                f"pocket_reduction={score_params.pocket_reduction}. "
+                "Pass --type pocket or point to a blind score model."
+            )
+
+
 def load_score_and_confidence_models(
-    score_dir: str | Path,
+    cfg_or_score_dir: Any = None,
     conf_dir: str | Path | None = None,
     *,
+    cfg: Any = None,
+    score_dir: str | Path | None = None,
+    load_confidence: bool = True,
     strict: bool = True,
+    use_custom_kernel: bool = True,
+    docking_type: str | None = None,
 ) -> tuple[Any, ModelConfig, Any | None, ModelConfig | None]:
     """
-    Load DiffDock-MLX score and confidence models in ``eval()`` mode.
+    Load DiffDock-MLX score and optional confidence models in ``eval()`` mode.
 
-    :param score_dir: Directory containing score model config and safetensors weights.
-    :param conf_dir: Optional directory containing confidence model config and weights.
+    Supports both calling conventions:
+      - Config-driven: ``load_score_and_confidence_models(cfg=eff_cfg, load_confidence=True)``
+        (or positional ``load_score_and_confidence_models(eff_cfg, ...)`` / ``()``),
+        which calls :func:`resolve_model_dirs`, guards against blind/pocket score
+        mismatches, and returns ``conf_model=None, conf_cfg=None`` cleanly when
+        confidence scoring is skipped or absent in pocket mode.
+      - Explicit paths (backward compatible):
+        ``load_score_and_confidence_models(score_dir, conf_dir=None, strict=True)``,
+        or a single bundle directory path containing ``score_model/``.
+
+    Automatically dispatches :class:`DiffDockAllAtomScoreModel` when
+    ``score_cfg.all_atoms`` is ``True``, otherwise :class:`DiffDockScoreModel`.
+
+    :param cfg_or_score_dir: ``InferenceConfig``/mapping (config-driven mode), explicit
+        score directory (or bundle directory) path, or ``None``.
+    :param conf_dir: Optional explicit confidence model directory when passing ``score_dir``.
+    :param cfg: Optional keyword ``InferenceConfig``/mapping (may also supply ``type``
+        validation alongside explicit ``score_dir``).
+    :param score_dir: Optional keyword explicit score model directory path.
+    :param load_confidence: When ``False``, skip loading the confidence model and return
+        ``(score_model, score_cfg, None, None)``.
     :param strict: Whether to enforce exact weight-key matching in ``load_weights``.
+    :param use_custom_kernel: Enable custom Metal tensor-product kernels in ``e3nn-mlx``.
+    :param docking_type: Optional explicit ``"blind"`` / ``"pocket"`` validation override.
     :return: Tuple ``(score_model, score_cfg, conf_model, conf_cfg)`` where confidence
-        entries are ``None`` when ``conf_dir`` is ``None``.
+        entries are ``None`` when confidence loading is skipped or unavailable.
+    :raises FileNotFoundError: If a required weight or parameter file is missing.
+    :raises TypeError: If conflicting positional and keyword arguments are supplied.
+    :raises ValueError: If the resolved score checkpoint mismatches the requested docking type.
     """
-    from diffdock_mlx.nn.score_model import DiffDockScoreModel
+    is_first_path = isinstance(cfg_or_score_dir, (str, Path, os.PathLike))
+    if is_first_path:
+        if score_dir is not None:
+            raise TypeError("Provide either positional score_dir or keyword score_dir, not both.")
+        explicit_score_path: Path | None = Path(os.fspath(cfg_or_score_dir)).expanduser()
+        eff_cfg = cfg
+    else:
+        if cfg_or_score_dir is not None and cfg is not None:
+            raise TypeError("Provide either positional cfg or keyword cfg, not both.")
+        eff_cfg = cfg_or_score_dir if cfg_or_score_dir is not None else cfg
+        explicit_score_path = Path(score_dir).expanduser() if score_dir is not None else None
 
-    score_model, score_params = load_single_model(score_dir, DiffDockScoreModel, strict=strict)
-    if conf_dir is None:
+    if explicit_score_path is not None:
+        if (
+            conf_dir is None
+            and not _is_model_leaf_dir(explicit_score_path)
+            and (explicit_score_path / "score_model").is_dir()
+        ):
+            resolved_score_dir = explicit_score_path / "score_model"
+            cand_conf = explicit_score_path / "confidence_model"
+            resolved_conf_dir: Path | None = (
+                cand_conf if (load_confidence and _is_model_leaf_dir(cand_conf)) else None
+            )
+        else:
+            resolved_score_dir = explicit_score_path
+            resolved_conf_dir = (
+                Path(conf_dir).expanduser() if (load_confidence and conf_dir is not None) else None
+            )
+        if docking_type is not None:
+            expected_type: str | None = str(docking_type).strip().lower()
+        elif eff_cfg is not None:
+            expected_type = _get_docking_type(eff_cfg)
+        else:
+            expected_type = None
+    else:
+        if conf_dir is not None:
+            raise TypeError("conf_dir requires score_dir when not resolving paths from cfg.")
+        resolved_score_dir, resolved_conf_dir = resolve_model_dirs(
+            eff_cfg, require_confidence=load_confidence
+        )
+        expected_type = (
+            str(docking_type).strip().lower()
+            if docking_type is not None
+            else _get_docking_type(eff_cfg)
+        )
+
+    score_params = load_model_parameters(resolved_score_dir)
+    if expected_type is not None:
+        _validate_score_docking_type(score_params, resolved_score_dir, expected_type)
+
+    if score_params.all_atoms:
+        from diffdock_mlx.nn.pocket_score_model import DiffDockAllAtomScoreModel
+
+        score_cls: Any = DiffDockAllAtomScoreModel
+    else:
+        from diffdock_mlx.nn.score_model import DiffDockScoreModel
+
+        score_cls = DiffDockScoreModel
+
+    score_model, score_params = load_single_model(
+        resolved_score_dir,
+        score_cls,
+        strict=strict,
+        use_custom_kernel=use_custom_kernel,
+    )
+    if resolved_conf_dir is None or not load_confidence:
         return score_model, score_params, None, None
 
     from diffdock_mlx.nn.confidence_model import DiffDockConfidenceModel
 
-    conf_model, conf_params = load_single_model(conf_dir, DiffDockConfidenceModel, strict=strict)
+    conf_model, conf_params = load_single_model(
+        resolved_conf_dir,
+        DiffDockConfidenceModel,
+        strict=strict,
+        use_custom_kernel=use_custom_kernel,
+    )
     return score_model, score_params, conf_model, conf_params

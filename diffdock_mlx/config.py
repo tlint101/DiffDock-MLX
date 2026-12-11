@@ -10,13 +10,18 @@ Implements:
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field, fields
 from importlib import resources
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 import yaml
+
+# Supported docking workflows (blind DiffDock-L vs. rigid pocket-targeted DiffDock-Pocket/RLDiff)
+VALID_DOCKING_TYPES: tuple[str, ...] = ("blind", "pocket")
 
 # Supported vina-metal>=0.2.0 scoring function presets (canonical + SMINA alias)
 VALID_VINA_SCORING_FUNCTIONS: tuple[str, ...] = (
@@ -31,6 +36,22 @@ VALID_VINA_SCORING_FUNCTIONS: tuple[str, ...] = (
 # Supported PoseBusters validation modes and filtering policies
 VALID_PB_MODES: tuple[str, ...] = ("dock", "dock_fast", "redock", "redock_fast")
 VALID_PB_FILTERS: tuple[str, ...] = ("none", "rank", "drop")
+
+# Pocket-mode diffusion defaults applied in load_inference_config ONLY when type == "pocket"
+# and not explicitly overridden by user YAML or CLI flags (RLDiff 20/20 steps, no temp scaling).
+POCKET_DEFAULT_INFERENCE_ARGS: Mapping[str, Any] = MappingProxyType(
+    {
+        "inference_steps": 20,
+        "actual_steps": 20,
+        "temp_sampling_tr": 1.0,
+        "temp_sampling_rot": 1.0,
+        "temp_sampling_tor": 1.0,
+        "temp_psi_tr": 0.0,
+        "temp_psi_rot": 0.0,
+        "temp_psi_tor": 0.0,
+        "initial_noise_std_proportion": -1.0,
+    }
+)
 
 # Fallback copy of the bundled default_inference_args.yaml keys
 # used only if package resource reading is unavailable.
@@ -123,6 +144,12 @@ class InferenceConfig:
     temp_sigma_data_tr: float = 0.9299802531572672
 
     # --- Runtime / CLI / I/O arguments ---
+    type: str = "blind"
+    ref_ligand: str | None = None
+    pocket_center: tuple[float, float, float] | None = None
+    pocket_buffer: float = 10.0
+    include_hetatm: bool = False
+    skip_confidence: bool = False
     complex_name: str | None = None
     protein_path: str | None = None
     protein_sequence: str | None = None
@@ -148,11 +175,26 @@ class InferenceConfig:
     extra: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
+        self.type = str(self.type).strip().lower()
+        if isinstance(self.ref_ligand, Path):
+            self.ref_ligand = str(self.ref_ligand)
+        self.pocket_center = _parse_pocket_center(self.pocket_center)
+        self.pocket_buffer = float(self.pocket_buffer)
+        self.include_hetatm = _parse_bool("include_hetatm", self.include_hetatm)
+        self.skip_confidence = _parse_bool("skip_confidence", self.skip_confidence)
         self.vina_sf = str(self.vina_sf).strip().lower()
         self.rank_by = str(self.rank_by).strip().lower()
         self.sdf_mode = str(self.sdf_mode).strip().lower()
         self.pb_mode = str(self.pb_mode).strip().lower()
         self.pb_filter = str(self.pb_filter).strip().lower()
+        if self.type not in VALID_DOCKING_TYPES:
+            raise ValueError(
+                f"Unsupported type {self.type!r}; expected one of {VALID_DOCKING_TYPES}."
+            )
+        if not math.isfinite(self.pocket_buffer) or self.pocket_buffer < 0.0:
+            raise ValueError(
+                f"pocket_buffer must be a finite non-negative number, got {self.pocket_buffer!r}."
+            )
         if self.poses <= 0:
             raise ValueError(f"poses must be positive, got {self.poses}")
         if self.batch_size <= 0:
@@ -228,6 +270,7 @@ _FLOAT_INFERENCE_FIELDS: frozenset[str] = frozenset(
         "inf_sched_alpha",
         "inf_sched_beta",
         "initial_noise_std_proportion",
+        "pocket_buffer",
         "temp_psi_rot",
         "temp_psi_tor",
         "temp_psi_tr",
@@ -253,7 +296,9 @@ _INT_INFERENCE_FIELDS: frozenset[str] = frozenset(
 
 _BOOL_INFERENCE_FIELDS: frozenset[str] = frozenset(
     {
+        "choose_residue",
         "different_schedules",
+        "include_hetatm",
         "no_final_step_noise",
         "no_model",
         "no_random",
@@ -261,9 +306,9 @@ _BOOL_INFERENCE_FIELDS: frozenset[str] = frozenset(
         "ode",
         "old_filtering_model",
         "old_score_model",
-        "resample_rdkit",
-        "choose_residue",
         "posebusters",
+        "resample_rdkit",
+        "skip_confidence",
         "vina_score",
     }
 )
@@ -296,9 +341,64 @@ def _parse_bool(key: str, value: Any) -> bool:
     raise ValueError(f"Invalid boolean value for {key!r}: {value!r}")
 
 
+def _parse_pocket_center(value: Any) -> tuple[float, float, float] | None:
+    """
+    Parse and validate an optional 3D pocket center coordinate triple.
+
+    Accepts ``None``, a 3-element numeric sequence ``(x, y, z)`` / ``[x, y, z]``,
+    or a comma-separated string ``"X,Y,Z"``.
+
+    :param value: Raw pocket center specification.
+    :return: Validated ``(x, y, z)`` float tuple, or ``None``.
+    :raises ValueError: If the value does not contain 3 finite numbers.
+    """
+    if value is None:
+        return None
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            return None
+        parts = [p.strip() for p in raw.split(",")]
+        if len(parts) != 3:
+            raise ValueError(
+                f"Invalid pocket_center {value!r}; expected 3 comma-separated floats 'X,Y,Z'."
+            )
+        try:
+            coords = (float(parts[0]), float(parts[1]), float(parts[2]))
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid pocket_center {value!r}; expected 3 comma-separated floats 'X,Y,Z'."
+            ) from exc
+    elif isinstance(value, (tuple, list)) or (
+        hasattr(value, "__len__")
+        and hasattr(value, "__iter__")
+        and not isinstance(value, (bytes, bytearray, Mapping))
+    ):
+        seq = list(value)
+        if len(seq) != 3:
+            raise ValueError(
+                f"Invalid pocket_center {value!r}; expected exactly 3 coordinates (x, y, z)."
+            )
+        try:
+            coords = (float(seq[0]), float(seq[1]), float(seq[2]))
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"Invalid pocket_center {value!r}; expected 3 finite numeric coordinates."
+            ) from exc
+    else:
+        raise ValueError(
+            f"Invalid pocket_center {value!r}; expected a 3-tuple of finite floats or 'X,Y,Z' string."
+        )
+    if not all(math.isfinite(c) for c in coords):
+        raise ValueError(f"pocket_center coordinates must be finite numbers, got {coords!r}.")
+    return coords
+
+
 def _coerce_inference_value(key: str, value: Any) -> Any:
     if value is None:
         return None
+    if key == "pocket_center":
+        return _parse_pocket_center(value)
     if key in _FLOAT_INFERENCE_FIELDS:
         return float(value)
     if key in _INT_INFERENCE_FIELDS:
@@ -318,7 +418,9 @@ def load_inference_config(
     Load an ``InferenceConfig`` with strict 3-tier precedence.
 
     Precedence (lowest to highest):
-    1. Bundled ``diffdock_mlx/default_inference_args.yaml`` defaults.
+    1. Bundled ``diffdock_mlx/default_inference_args.yaml`` defaults (plus
+       :data:`POCKET_DEFAULT_INFERENCE_ARGS` when the effective ``type`` is
+       ``"pocket"``).
     2. User ``--config`` YAML file (if provided).
     3. Explicit non-``None`` CLI overrides (omitted CLI flags must be ``None`` so
        they never clobber YAML values).
@@ -328,13 +430,14 @@ def load_inference_config(
     :return: Validated :class:`InferenceConfig` instance.
     :raises FileNotFoundError: If ``config_path`` is provided but does not exist.
     :raises TypeError: If the YAML root in ``config_path`` is not a mapping.
-    :raises ValueError: If step counts, ``poses``, ``batch_size``, ``sdf_mode``, ``vina_sf``,
-        or ``rank_by`` are invalid.
+    :raises ValueError: If step counts, ``type``, ``pocket_center``, ``pocket_buffer``,
+        ``poses``, ``batch_size``, ``sdf_mode``, ``vina_sf``, or ``rank_by`` are invalid.
     """
-    merged: dict[str, Any] = _normalize_tier_mapping(
+    bundled: dict[str, Any] = _normalize_tier_mapping(
         load_bundled_default_inference_args(), drop_none=False
     )
 
+    norm_yaml: dict[str, Any] = {}
     if config_path is not None:
         cfg_file = Path(config_path)
         if not cfg_file.is_file():
@@ -344,19 +447,35 @@ def load_inference_config(
             user_raw = {}
         if not isinstance(user_raw, Mapping):
             raise TypeError(
-                f"Expected YAML mapping in {cfg_file}, got {type(user_raw).__name__}"
+                f"Expected YAML mapping in {cfg_file}, got {user_raw.__class__.__name__}"
             )
-        merged.update(_normalize_tier_mapping(user_raw, drop_none=False))
+        norm_yaml = _normalize_tier_mapping(user_raw, drop_none=False)
 
-    if cli_overrides is not None:
-        norm_cli = _normalize_tier_mapping(cli_overrides, drop_none=True)
-        merged.update(norm_cli)
-        # Explicit CLI --rank_by vina overrides a YAML vina_score: false unless CLI also disabled it
-        if (
-            str(norm_cli.get("rank_by", "")).strip().lower() == "vina"
-            and "vina_score" not in norm_cli
-        ):
-            merged["vina_score"] = True
+    norm_cli: dict[str, Any] = (
+        _normalize_tier_mapping(cli_overrides, drop_none=True)
+        if cli_overrides is not None
+        else {}
+    )
+
+    raw_type: Any = bundled.get("type", "blind")
+    if "type" in norm_yaml:
+        raw_type = norm_yaml["type"]
+    if "type" in norm_cli:
+        raw_type = norm_cli["type"]
+    effective_type = str(raw_type).strip().lower() if raw_type is not None else ""
+
+    merged: dict[str, Any] = dict(bundled)
+    if effective_type == "pocket":
+        merged.update(POCKET_DEFAULT_INFERENCE_ARGS)
+    merged.update(norm_yaml)
+    merged.update(norm_cli)
+
+    # Explicit CLI --rank_by vina overrides a YAML vina_score: false unless CLI also disabled it
+    if (
+        str(norm_cli.get("rank_by", "")).strip().lower() == "vina"
+        and "vina_score" not in norm_cli
+    ):
+        merged["vina_score"] = True
 
     kwargs: dict[str, Any] = {}
     extra: dict[str, Any] = {}
@@ -397,6 +516,8 @@ class ModelConfig(Mapping[str, Any]):
     confidence_no_batchnorm: bool = False
     confidence_dropout: float = 0.0
     rmsd_classification_cutoff: float | list[float] | None = None
+    sc_rmsd_classification_cutoff: float | list[float] | None = None
+    flexible_sidechains: bool = False
     embed_also_ligand: bool = False
     reduce_pseudoscalars: bool = False
     no_differentiate_convolutions: bool = False
@@ -423,18 +544,24 @@ class ModelConfig(Mapping[str, Any]):
     affinity_prediction: bool = False
     parallel: int = 1
 
-    # Graph / cutoff parameters
+    # Graph / cutoff / pocket parameters
     max_radius: float = 5.0
     receptor_radius: float = 15.0
+    rec_distance_expansion_max: float = 30.0
     c_alpha_max_neighbors: int = 24
     atom_radius: float = 5.0
     atom_max_neighbors: int = 8
+    not_fixed_knn_radius_graph: bool = False
     not_knn_only_graph: bool = False
     dynamic_max_cross: bool = True
     cross_max_distance: float = 80.0
     cross_cutoff_weight: float = 3.0
     cross_cutoff_bias: float = 20.0
     crop_beyond: float | None = None
+    pocket_reduction: bool = False
+    pocket_buffer: float = 10.0
+    pocket_cutoff: float = 5.0
+    pocket_reduction_mode: str = "center-dist"
 
     # Noise schedule bounds
     tr_sigma_min: float = 0.1
@@ -458,8 +585,17 @@ class ModelConfig(Mapping[str, Any]):
     raw: dict[str, Any] = field(default_factory=dict)
 
     @property
+    def all_atom(self) -> bool:
+        """Alias for ``all_atoms`` matching legacy ``all_atom`` YAML keys."""
+        return self.all_atoms
+
+    @property
     def batch_norm(self) -> bool:
         return not self.no_batch_norm
+
+    @property
+    def fixed_knn_radius_graph(self) -> bool:
+        return not self.not_fixed_knn_radius_graph
 
     @property
     def knn_only_graph(self) -> bool:
@@ -508,35 +644,68 @@ class ModelConfig(Mapping[str, Any]):
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> ModelConfig:
-        """Construct ``ModelConfig`` from a parsed ``model_parameters.yml`` mapping."""
+        """
+        Construct ``ModelConfig`` from a parsed ``model_parameters.yml`` mapping.
+
+        Resolves legacy aliases (``all_atom`` -> ``all_atoms``, ``rec_max_radius`` ->
+        ``rec_distance_expansion_max`` defaulting to ``30.0`` per upstream ``get_model()``)
+        and upstream ``lm_embedding_type`` conventions.
+
+        :param data: Parsed YAML mapping from ``model_parameters.yml``.
+        :return: Populated :class:`ModelConfig` instance.
+        """
         raw = dict(data)
         known = {f.name for f in fields(cls) if f.name != "raw"}
         kwargs: dict[str, Any] = {"raw": raw}
+        float_fields = {
+            "embedding_scale",
+            "dropout",
+            "confidence_dropout",
+            "sidechain_loss_weight",
+            "backbone_loss_weight",
+            "max_radius",
+            "receptor_radius",
+            "rec_distance_expansion_max",
+            "atom_radius",
+            "cross_max_distance",
+            "cross_cutoff_weight",
+            "cross_cutoff_bias",
+            "crop_beyond",
+            "pocket_buffer",
+            "pocket_cutoff",
+            "tr_sigma_min",
+            "tr_sigma_max",
+            "rot_sigma_min",
+            "rot_sigma_max",
+            "tor_sigma_min",
+            "tor_sigma_max",
+        }
         for key in known:
             if key in raw:
                 val = raw[key]
-                if val is not None and key in {
-                    "embedding_scale",
-                    "dropout",
-                    "confidence_dropout",
-                    "sidechain_loss_weight",
-                    "backbone_loss_weight",
-                    "max_radius",
-                    "receptor_radius",
-                    "atom_radius",
-                    "cross_max_distance",
-                    "cross_cutoff_weight",
-                    "cross_cutoff_bias",
-                    "crop_beyond",
-                    "tr_sigma_min",
-                    "tr_sigma_max",
-                    "rot_sigma_min",
-                    "rot_sigma_max",
-                    "tor_sigma_min",
-                    "tor_sigma_max",
-                }:
+                if val is not None and key in float_fields:
                     val = float(val)
+                elif key == "sc_rmsd_classification_cutoff" and val is not None:
+                    if isinstance(val, list):
+                        val = [float(x) for x in val]
+                    elif isinstance(val, (int, float)) and not isinstance(val, bool):
+                        val = float(val)
                 kwargs[key] = val
+
+        # Alias: legacy `all_atom` -> canonical `all_atoms`
+        if ("all_atoms" not in raw or raw["all_atoms"] is None) and raw.get("all_atom") is not None:
+            kwargs["all_atoms"] = bool(raw["all_atom"])
+        elif kwargs.get("all_atoms") is None and "all_atoms" in kwargs:
+            del kwargs["all_atoms"]
+
+        # Alias: `rec_max_radius` -> `rec_distance_expansion_max` (upstream get_model() default 30.0)
+        if (
+            "rec_distance_expansion_max" not in raw or raw["rec_distance_expansion_max"] is None
+        ):
+            if raw.get("rec_max_radius") is not None:
+                kwargs["rec_distance_expansion_max"] = float(raw["rec_max_radius"])
+            elif "rec_distance_expansion_max" in kwargs:
+                del kwargs["rec_distance_expansion_max"]
 
         # Resolve upstream lm_embedding_type convention if omitted in YAML
         if kwargs.get("lm_embedding_type") is None:
@@ -585,7 +754,7 @@ class ModelConfig(Mapping[str, Any]):
             loaded = yaml.full_load(text)
         if not isinstance(loaded, Mapping):
             raise TypeError(
-                f"Expected YAML mapping in {yml_path}, got {type(loaded).__name__}"
+                f"Expected YAML mapping in {yml_path}, got {loaded.__class__.__name__}"
             )
         return cls.from_dict(loaded)
 
@@ -593,7 +762,9 @@ class ModelConfig(Mapping[str, Any]):
 _MODEL_CONFIG_PUBLIC_KEYS: frozenset[str] = frozenset(
     {f.name for f in fields(ModelConfig) if f.name != "raw"}
     | {
+        "all_atom",
         "batch_norm",
+        "fixed_knn_radius_graph",
         "knn_only_graph",
         "fixed_center_conv",
         "differentiate_convolutions",
@@ -623,6 +794,8 @@ def load_model_config(
 
 
 __all__ = [
+    "POCKET_DEFAULT_INFERENCE_ARGS",
+    "VALID_DOCKING_TYPES",
     "VALID_PB_FILTERS",
     "VALID_PB_MODES",
     "VALID_VINA_SCORING_FUNCTIONS",

@@ -2,11 +2,13 @@
 
 from diffdock_mlx.featurization.graph import (
     EDGE_BUCKETS,
+    AllAtomScoreStepGraph,
     ConfidenceGraph,
     CroppedReceptor,
     PaddedEdges,
     ReceptorGraph,
     ScoreStepGraph,
+    build_all_atom_score_graph,
     build_confidence_graph,
     build_ligand_dynamic_edges,
     build_receptor_graph,
@@ -50,7 +52,10 @@ from diffdock_mlx.featurization.protein import (
     REC_RESIDUE_FEATURE_DIMS,
     THREE_TO_ONE,
     ReceptorData,
+    crop_receptor_to_pocket,
+    extract_ref_ligand_xyz,
     parse_receptor_pdb,
+    resolve_pocket_center,
 )
 
 __all__ = [
@@ -71,6 +76,7 @@ __all__ = [
     "REC_ATOM_FEATURE_DIMS",
     "REC_RESIDUE_FEATURE_DIMS",
     "THREE_TO_ONE",
+    "AllAtomScoreStepGraph",
     "ConfidenceGraph",
     "CroppedReceptor",
     "LigandData",
@@ -78,6 +84,7 @@ __all__ = [
     "ReceptorData",
     "ReceptorGraph",
     "ScoreStepGraph",
+    "build_all_atom_score_graph",
     "build_confidence_graph",
     "build_ligand_covalent_graph",
     "build_ligand_dynamic_edges",
@@ -86,6 +93,8 @@ __all__ = [
     "build_torsion_bond_graph",
     "compute_cross_cutoff",
     "crop_beyond",
+    "crop_receptor_to_pocket",
+    "extract_ref_ligand_xyz",
     "featurize_ligand_atoms",
     "generate_conformer",
     "get_transformation_mask",
@@ -97,6 +106,7 @@ __all__ = [
     "radius",
     "radius_graph",
     "read_molecule",
+    "resolve_pocket_center",
     "safe_index",
     "select_edge_bucket",
     "subgraph_relabel",

@@ -1,8 +1,12 @@
-"""DiffDock v1.1 all-atom SE(3)-equivariant confidence model (``old_filtering_model: true``).
+"""DiffDock v1.1 & DiffDock-Pocket all-atom SE(3)-equivariant confidence model.
 
-MLX port of ``.ref/DiffDock/models/old_aa_model.py:AAOldModel`` matching
-official ``v1.1.3`` weights (``best_model_epoch75.pt``) and arbitrary user-trained
-``model_parameters.yml`` configurations.
+Pure-MLX port of:
+- ``.ref/DiffDock/models/old_aa_model.py:AAOldModel`` (blind DiffDock-L ``v1.1.3``,
+  ``sh_lmax=2``, ``427`` tensors, 2-class logit output)
+- ``.ref/DiffDock-Pocket/models/all_atom_score_model.py:TensorProductScoreModel``
+  (``confidence_mode=True``, ``sh_lmax=1``, ``FasterTensorProduct``,
+  ``skip_bn_if_empty=True``, ``flexible_sidechains=True`` zero-padded rigid readout,
+  ``427`` tensors, scalar binary logit output)
 """
 
 from __future__ import annotations
@@ -80,6 +84,17 @@ def _resolve_conf_lm_type(params: Mapping[str, Any]) -> str | None:
 
 
 def _resolve_num_confidence_outputs(params: Mapping[str, Any]) -> int:
+    """
+    Resolve confidence predictor output dimension from ``model_parameters.yml``.
+
+    Handles both blind DiffDock-L (``rmsd_classification_cutoff: [2.0]`` -> ``2``)
+    and DiffDock-Pocket dual-cutoff binary classifiers (scalar
+    ``rmsd_classification_cutoff: 2.0`` paired with ``sc_rmsd_classification_cutoff: 1.0``
+    -> ``1``).
+
+    :param params: Mapping or ``ModelConfig`` loaded from ``model_parameters.yml``.
+    :return: Number of output logits produced by ``confidence_predictor``.
+    """
     if params.get("num_confidence_outputs") is not None:
         return int(params["num_confidence_outputs"])
     cutoffs = params.get("rmsd_classification_cutoff")
@@ -411,7 +426,13 @@ def prepare_confidence_inputs_batch(
 
 
 class DiffDockConfidenceModel(nn.Module):
-    """Pure-MLX DiffDock v1.1 all-atom confidence model (``AAOldModel``, ``old_filtering_model: true``)."""
+    """Pure-MLX DiffDock v1.1 and DiffDock-Pocket all-atom confidence model.
+
+    Supports both blind DiffDock-L ``AAOldModel`` (``sh_lmax=2``, ``faster=False``,
+    ``flexible_sidechains=False``) and DiffDock-Pocket rigid confidence scoring
+    (``sh_lmax=1``, ``faster=True``, ``skip_bn_if_empty=True``,
+    ``flexible_sidechains=True`` with zero-padded sidechain atom readout branch).
+    """
 
     def __init__(
         self,
@@ -430,6 +451,7 @@ class DiffDockConfidenceModel(nn.Module):
         embedding_type: str = "sinusoidal",
         embedding_scale: float = 10000.0,
         lm_embedding_type: str | None = "esm",
+        lm_embedding_dim: int = 1280,
         use_old_atom_encoder: bool = True,
         use_second_order_repr: bool = False,
         batch_norm: bool = True,
@@ -440,8 +462,50 @@ class DiffDockConfidenceModel(nn.Module):
         affinity_prediction: bool = False,
         separate_noise_schedule: bool = False,
         no_aminoacid_identities: bool = False,
+        flexible_sidechains: bool = False,
+        faster: bool | None = None,
+        skip_bn_if_empty: bool | None = None,
         use_custom_kernel: bool = True,
     ) -> None:
+        """
+        Initialize a ``DiffDockConfidenceModel``.
+
+        :param ns: Scalar hidden channel width (default ``24``).
+        :param nv: Vector hidden channel width (default ``6``).
+        :param num_conv_layers: Number of 9-way message-passing blocks (default ``5``).
+        :param sh_lmax: Maximum spherical harmonic degree (``2`` for blind DiffDock-L,
+            ``1`` for DiffDock-Pocket).
+        :param in_lig_edge_features: Ligand covalent edge feature width (default ``4``).
+        :param sigma_embed_dim: Sinusoidal timestep embedding width (default ``32``).
+        :param distance_embed_dim: Intra-graph distance RBF width (default ``32``).
+        :param cross_distance_embed_dim: Cross-graph distance RBF width (default ``32``).
+        :param lig_max_radius: Ligand/atom RBF maximum radius in Ångströms (default ``5.0``).
+        :param rec_max_radius: Receptor/atom-residue RBF maximum radius in Ångströms
+            (default ``30.0``; honors ``ModelConfig.rec_distance_expansion_max``).
+        :param cross_max_distance: Cross-edge RBF maximum radius in Ångströms (default ``80.0``).
+        :param embedding_type: Timestep embedding type (``"sinusoidal"``).
+        :param embedding_scale: Sinusoidal timestep multiplier (default ``10000.0``).
+        :param lm_embedding_type: Language-model embedding mode (``"esm"``, ``"precomputed"``, or ``None``).
+        :param lm_embedding_dim: Language-model embedding width (default ``1280``).
+        :param use_old_atom_encoder: Use legacy :class:`OldAtomEncoder` when ``True`` (default).
+        :param use_second_order_repr: Include ``l = 2`` node irreps when ``True``.
+        :param batch_norm: Enable ``EquivariantBatchNorm`` in conv layers (default ``True``).
+        :param dropout: Dropout probability inside edge and conv MLPs.
+        :param confidence_dropout: Dropout probability inside ``confidence_predictor``.
+        :param confidence_no_batchnorm: Disable 1D BatchNorm in ``confidence_predictor`` when ``True``.
+        :param num_confidence_outputs: Number of confidence logits (``2`` blind, ``1`` pocket).
+        :param affinity_prediction: Append an auxiliary affinity output when ``True``.
+        :param separate_noise_schedule: Use concatenated ``(tr, rot, tor)`` timestep embeddings.
+        :param no_aminoacid_identities: Zero out receptor residue inputs when ``True``.
+        :param flexible_sidechains: When ``True``, double the ``confidence_predictor`` input width
+            (``4 * ns`` for ``num_conv_layers >= 3``) and zero-pad the atom readout branch during
+            rigid inference (matching DiffDock-Pocket ``confidence_model/best_model.pt``).
+        :param faster: Optional override for ``FasterTensorProduct`` selection; defaults to
+            ``sh_lmax == 1 and not use_second_order_repr``.
+        :param skip_bn_if_empty: Optional override for zero-edge BN skipping in conv layers;
+            defaults to ``faster`` (``False`` for blind, ``True`` for DiffDock-Pocket).
+        :param use_custom_kernel: Enable custom Metal tensor-product kernels in ``e3nn-mlx``.
+        """
         super().__init__()
         self.ns = int(ns)
         self.nv = int(nv)
@@ -462,6 +526,9 @@ class DiffDockConfidenceModel(nn.Module):
         self.embedding_type = str(embedding_type)
         self.embedding_scale = float(embedding_scale)
         self.lm_embedding_type = lm_embedding_type
+        self.lm_embedding_dim = (
+            int(lm_embedding_dim) if self.lm_embedding_type is not None else 0
+        )
         self.use_old_atom_encoder = bool(use_old_atom_encoder)
         self.use_second_order_repr = bool(use_second_order_repr)
         self.batch_norm = bool(batch_norm)
@@ -471,6 +538,15 @@ class DiffDockConfidenceModel(nn.Module):
         self.num_confidence_outputs = int(num_confidence_outputs)
         self.affinity_prediction = bool(affinity_prediction)
         self.no_aminoacid_identities = bool(no_aminoacid_identities)
+        self.flexible_sidechains = bool(flexible_sidechains)
+        self.faster = (
+            (self.sh_lmax == 1 and not self.use_second_order_repr)
+            if faster is None
+            else bool(faster)
+        )
+        self.skip_bn_if_empty = (
+            self.faster if skip_bn_if_empty is None else bool(skip_bn_if_empty)
+        )
 
         self.timestep_emb_func = get_timestep_embedding(
             self.embedding_type, self.base_sigma_embed_dim, self.embedding_scale
@@ -488,6 +564,7 @@ class DiffDockConfidenceModel(nn.Module):
                 feature_dims=REC_RESIDUE_FEATURE_DIMS,
                 sigma_embed_dim=self.sigma_embed_dim,
                 lm_embedding_type=self.lm_embedding_type,
+                lm_embedding_dim=self.lm_embedding_dim if self.lm_embedding_dim > 0 else 1280,
             )
             self.atom_node_embedding: nn.Module = OldAtomEncoder(
                 emb_dim=self.ns,
@@ -495,7 +572,6 @@ class DiffDockConfidenceModel(nn.Module):
                 sigma_embed_dim=self.sigma_embed_dim,
             )
         else:
-            lm_dim = 1280 if self.lm_embedding_type is not None else 0
             self.lig_node_embedding = AtomEncoder(
                 emb_dim=self.ns,
                 feature_dims=LIG_FEATURE_DIMS,
@@ -505,7 +581,7 @@ class DiffDockConfidenceModel(nn.Module):
                 emb_dim=self.ns,
                 feature_dims=REC_RESIDUE_FEATURE_DIMS,
                 sigma_embed_dim=self.sigma_embed_dim,
-                lm_embedding_dim=lm_dim,
+                lm_embedding_dim=self.lm_embedding_dim,
             )
             self.atom_node_embedding = AtomEncoder(
                 emb_dim=self.ns,
@@ -569,7 +645,7 @@ class DiffDockConfidenceModel(nn.Module):
         )
 
         # Instantiate ALL 9 * num_conv_layers (45) layers including conv_layers[39..44]
-        # so strict=True weight loading matches best_model_epoch75.pt verbatim.
+        # so strict=True weight loading matches both blind and pocket checkpoints verbatim.
         self.conv_layers: list[OldTensorProductConvLayer] = []
         for i in range(self.num_conv_layers):
             in_ir = irrep_seq[min(i, len(irrep_seq) - 1)]
@@ -585,6 +661,8 @@ class DiffDockConfidenceModel(nn.Module):
                         batch_norm=self.batch_norm,
                         dropout=self.dropout,
                         use_custom_kernel=use_custom_kernel,
+                        faster=self.faster,
+                        skip_bn_if_empty=self.skip_bn_if_empty,
                     )
                 )
 
@@ -592,6 +670,8 @@ class DiffDockConfidenceModel(nn.Module):
             1 if self.affinity_prediction else 0
         )
         readout_in = 2 * self.ns if self.num_conv_layers >= 3 else self.ns
+        if self.flexible_sidechains:
+            readout_in *= 2
         self.confidence_predictor = nn.Sequential(
             nn.Linear(readout_in, self.ns),
             nn.BatchNorm(self.ns) if not self.confidence_no_batchnorm else nn.Identity(),
@@ -622,6 +702,17 @@ class DiffDockConfidenceModel(nn.Module):
             raise NotImplementedError("parallel > 1 is not used by DiffDock-L v1.1")
         raw_use_old = params.get("use_old_atom_encoder")
         use_old_atom_encoder = True if raw_use_old is None else bool(raw_use_old)
+        # Upstream get_model() defaults rec_max_radius=30.0 (NOT receptor_radius=15.0)
+        rec_max_radius = float(
+            params["rec_distance_expansion_max"]
+            if params.get("rec_distance_expansion_max") is not None
+            else params.get("rec_max_radius", 30.0)
+        )
+        lm_dim = (
+            int(params["lm_embedding_dim"])
+            if params.get("lm_embedding_dim") is not None
+            else 1280
+        )
         return cls(
             ns=int(params["ns"]),
             nv=int(params["nv"]),
@@ -632,12 +723,12 @@ class DiffDockConfidenceModel(nn.Module):
             distance_embed_dim=int(params["distance_embed_dim"]),
             cross_distance_embed_dim=int(params["cross_distance_embed_dim"]),
             lig_max_radius=float(params.get("max_radius", 5.0)),
-            # Upstream get_model() defaults rec_max_radius=30.0 (NOT receptor_radius=15.0)
-            rec_max_radius=float(params.get("rec_max_radius", 30.0)),
+            rec_max_radius=rec_max_radius,
             cross_max_distance=float(params.get("cross_max_distance", 80.0)),
             embedding_type=str(params.get("embedding_type", "sinusoidal")),
             embedding_scale=float(params.get("embedding_scale", 10000.0)),
             lm_embedding_type=_resolve_conf_lm_type(params),
+            lm_embedding_dim=lm_dim,
             use_old_atom_encoder=use_old_atom_encoder,
             use_second_order_repr=bool(params.get("use_second_order_repr", False)),
             batch_norm=not bool(params.get("no_batch_norm", False)),
@@ -648,6 +739,7 @@ class DiffDockConfidenceModel(nn.Module):
             affinity_prediction=bool(params.get("affinity_prediction", False)),
             separate_noise_schedule=bool(params.get("separate_noise_schedule", False)),
             no_aminoacid_identities=bool(params.get("no_aminoacid_identities", False)),
+            flexible_sidechains=bool(params.get("flexible_sidechains", False)),
             use_custom_kernel=use_custom_kernel,
         )
 
@@ -1034,7 +1126,8 @@ class DiffDockConfidenceModel(nn.Module):
                     + rl_update
                 )
 
-        # 5. Confidence readout (24x0e + 24x0o = 48 dims -> global mean pool -> 3-layer MLP)
+        # 5. Confidence readout (2*ns ligand scalars, plus zero-padded 2*ns atom branch
+        # when flexible_sidechains=True in rigid pocket mode -> global mean pool -> 3-layer MLP)
         if self.num_conv_layers >= 3:
             scalar_lig_attr = mx.concatenate(
                 [lig_node_attr[:, : self.ns], lig_node_attr[:, -self.ns :]], axis=1
@@ -1046,10 +1139,16 @@ class DiffDockConfidenceModel(nn.Module):
         else:
             assert lig_batch is not None
             pooled = scatter_mean(scalar_lig_attr, lig_batch, dim_size=num_graphs)
+        if self.flexible_sidechains:
+            # Rigid inference (num_flexible_bonds == 0): zero-pad the atom branch
+            # matching DiffDock-Pocket/models/all_atom_score_model.py:335-342.
+            confidence_input = mx.concatenate([pooled, mx.zeros_like(pooled)], axis=1)
+        else:
+            confidence_input = pooled
         if capture_intermediates:
-            intermediates["confidence_pooled"] = pooled
+            intermediates["confidence_pooled"] = confidence_input
 
-        confidence = self.confidence_predictor(pooled)
+        confidence = self.confidence_predictor(confidence_input)
         if confidence.shape[-1] == 1:
             confidence = confidence.squeeze(axis=-1)
 

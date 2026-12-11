@@ -2,7 +2,8 @@
 
 Pure Python stdlib ``csv`` + RDKit (zero ``pandas`` dependency):
 - Parses ``name,smiles`` batch CSVs (preserving arbitrary extra user columns verbatim,
-  accepting a shared ``--protein_path`` or per-row ``protein_path`` override, and failing
+  accepting a shared ``--protein_path`` or per-row ``protein_path`` override, optional
+  per-row pocket columns ``ref_ligand`` and ``pocket_center_{x,y,z}``, and failing
   fast on ``protein_sequence`` without ``protein_path`` because ESMFold is out of scope).
 - Uncenters predicted poses by ``+ original_center``, ranks by DiffDock confidence
   (descending) or VinaMetal affinity (ascending) with optional PoseBusters ranking or
@@ -64,12 +65,25 @@ _RANK_SUFFIX_RE = re.compile(r"_rank(\d+)$")
 
 @dataclass(frozen=True)
 class ComplexInput:
-    """Single complex specification loaded from a batch CSV."""
+    """
+    Single complex specification loaded from a batch CSV or DataFrame.
+
+    :ivar complex_name: Validated safe molecule/complex identifier.
+    :ivar protein_path: Path to the receptor ``.pdb`` file.
+    :ivar ligand: Ligand SMILES string or 3D ligand structure file path.
+    :ivar row_data: Verbatim original input columns mapped to string values in input order.
+    :ivar ref_ligand: Optional per-row reference ligand file path (``.sdf``/``.mol2``/
+        ``.pdb``/``.pdbqt``) defining the binding pocket (primary override).
+    :ivar pocket_center: Optional per-row explicit 3D pocket center ``(x, y, z)`` in
+        raw PDB Ångströms (secondary fallback).
+    """
 
     complex_name: str
     protein_path: Path
     ligand: str
     row_data: dict[str, str] = field(default_factory=dict)
+    ref_ligand: str | None = None
+    pocket_center: tuple[float, float, float] | None = None
 
 
 @dataclass(frozen=True)
@@ -139,6 +153,73 @@ def _clean_csv_cell(value: str | None) -> str | None:
     return stripped
 
 
+def _parse_pocket_center_row(
+    row_data: Mapping[str, str],
+    pc_cols: tuple[str | None, str | None, str | None],
+    *,
+    source_label: str,
+    row_idx: int,
+    complex_name: str,
+) -> tuple[float, float, float] | None:
+    """
+    Parse optional per-row ``pocket_center_{x,y,z}`` columns with strict all-or-none validation.
+
+    :param row_data: Mapping of original input column names to stringified cell values.
+    :param pc_cols: Resolved column names ``(x_col, y_col, z_col)`` or ``None`` if absent.
+    :param source_label: Human-readable input source label for error messages.
+    :param row_idx: Zero-based input row index for error messages.
+    :param complex_name: Validated molecule/complex name for error messages.
+    :return: Validated finite ``(x, y, z)`` float tuple, or ``None`` when all three are blank.
+    :raises ValueError: If only one or two coordinates are populated (all-or-none violation) or
+        if any coordinate cannot be parsed as a finite float.
+    """
+    axis_names = ("pocket_center_x", "pocket_center_y", "pocket_center_z")
+    raw_vals: list[str | None] = []
+    for col in pc_cols:
+        if col is None:
+            raw_vals.append(None)
+        else:
+            cell = row_data.get(col)
+            stripped = cell.strip() if cell is not None else ""
+            raw_vals.append(stripped if stripped else None)
+
+    filled_count = sum(v is not None for v in raw_vals)
+    if filled_count == 0:
+        return None
+    if filled_count != 3:
+        present_axes = [
+            axis for axis, val in zip(axis_names, raw_vals, strict=True) if val is not None
+        ]
+        missing_axes = [
+            axis for axis, val in zip(axis_names, raw_vals, strict=True) if val is None
+        ]
+        raise ValueError(
+            f"{source_label} row {row_idx} ({complex_name!r}) has incomplete pocket_center "
+            f"coordinates (provided {', '.join(present_axes)}; missing {', '.join(missing_axes)}). "
+            "Specify all three of 'pocket_center_x', 'pocket_center_y', 'pocket_center_z' "
+            "or leave all three blank."
+        )
+
+    parsed: list[float] = []
+    for axis, raw in zip(axis_names, raw_vals, strict=True):
+        assert raw is not None
+        try:
+            val = float(raw)
+        except ValueError as exc:
+            raise ValueError(
+                f"{source_label} row {row_idx} ({complex_name!r}) has invalid float for "
+                f"{axis!r}: {raw!r}."
+            ) from exc
+        if not math.isfinite(val):
+            raise ValueError(
+                f"{source_label} row {row_idx} ({complex_name!r}) has non-finite float for "
+                f"{axis!r}: {raw!r}."
+            )
+        parsed.append(val)
+
+    return (parsed[0], parsed[1], parsed[2])
+
+
 def _parse_batch_rows(
     rows: Iterable[Mapping[Any, Any]],
     input_columns: Sequence[str],
@@ -146,7 +227,24 @@ def _parse_batch_rows(
     source_label: str,
     default_protein_path: Path | str | None = None,
 ) -> tuple[list[ComplexInput], list[str]]:
-    """Shared row parser/validator for CSV files and duck-typed DataFrames."""
+    """
+    Shared row parser and validator for CSV files and duck-typed DataFrames.
+
+    Recognizes ``name``, ``smiles``, ``protein_path``, ``protein_sequence``, ``ref_ligand``,
+    and ``pocket_center_{x,y,z}`` headers case-insensitively while preserving every original
+    input column verbatim in input order in ``ComplexInput.row_data`` and the returned column
+    list.
+
+    :param rows: Iterable of row mappings keyed by original column names.
+    :param input_columns: Sequence of original column names in input order.
+    :param source_label: Human-readable input source label for error messages.
+    :param default_protein_path: Optional shared receptor ``.pdb`` path used when a row omits
+        ``protein_path``.
+    :return: Tuple ``(entries, input_columns)`` preserving exact input row and column order.
+    :raises ValueError: If required columns/values are missing, names are duplicate or unsafe,
+        a row supplies ``protein_sequence`` without ``protein_path``, or per-row
+        ``pocket_center_{x,y,z}`` values violate all-or-none finite float validation.
+    """
     cols = [str(c) for c in input_columns]
     col_by_lower: dict[str, str] = {}
     for col in cols:
@@ -165,6 +263,12 @@ def _parse_batch_rows(
     smiles_col = col_by_lower["smiles"]
     prot_col = col_by_lower.get("protein_path")
     seq_col = col_by_lower.get("protein_sequence")
+    ref_lig_col = col_by_lower.get("ref_ligand")
+    pc_cols: tuple[str | None, str | None, str | None] = (
+        col_by_lower.get("pocket_center_x"),
+        col_by_lower.get("pocket_center_y"),
+        col_by_lower.get("pocket_center_z"),
+    )
     default_prot = (
         _clean_csv_cell(str(default_protein_path)) if default_protein_path is not None else None
     )
@@ -208,12 +312,25 @@ def _parse_batch_rows(
         if ligand_val is None:
             raise ValueError(f"{source_label} row {idx} ({complex_name!r}) is missing 'smiles'.")
 
+        ref_ligand = (
+            _clean_csv_cell(row_data.get(ref_lig_col)) if ref_lig_col is not None else None
+        )
+        pocket_center = _parse_pocket_center_row(
+            row_data,
+            pc_cols,
+            source_label=source_label,
+            row_idx=idx,
+            complex_name=complex_name,
+        )
+
         entries.append(
             ComplexInput(
                 complex_name=complex_name,
                 protein_path=Path(resolved_prot),
                 ligand=ligand_val,
                 row_data=row_data,
+                ref_ligand=ref_ligand,
+                pocket_center=pocket_center,
             )
         )
 
@@ -228,11 +345,14 @@ def load_batch_csv(
     """
     Parse a ``name,smiles`` batch CSV file.
 
-    Matches ``name``, ``smiles``, ``protein_path``, and ``protein_sequence`` headers
-    case-insensitively (e.g. ``Name`` / ``SMILES``) while preserving exact original input
-    column names and order in ``ComplexInput.row_data`` and ``results.csv``. Rows may
-    optionally specify ``protein_path`` to override ``default_protein_path``, and fail fast
-    if ``protein_sequence`` is provided without a PDB path (ESMFold is out of scope).
+    Matches ``name``, ``smiles``, ``protein_path``, ``protein_sequence``, ``ref_ligand``, and
+    ``pocket_center_{x,y,z}`` headers case-insensitively (e.g. ``Name`` / ``SMILES`` /
+    ``Ref_Ligand``) while preserving exact original input column names and order in
+    ``ComplexInput.row_data`` and ``results.csv``. Rows may optionally specify
+    ``protein_path`` to override ``default_protein_path``, ``ref_ligand`` for per-row pocket
+    reference ligands, and all three of ``pocket_center_x``, ``pocket_center_y``,
+    ``pocket_center_z`` (validated all-or-none as finite floats), and fail fast if
+    ``protein_sequence`` is provided without a PDB path (ESMFold is out of scope).
 
     :param csv_path: Path to input ``.csv`` file (UTF-8 or UTF-8 with BOM).
     :param default_protein_path: Shared receptor ``.pdb`` path used for any row that omits
@@ -240,7 +360,8 @@ def load_batch_csv(
     :return: Tuple ``(entries, input_columns)`` preserving exact input CSV row and column order.
     :raises FileNotFoundError: If ``csv_path`` does not exist.
     :raises ValueError: If required columns/values are missing, molecule names are duplicate or
-        unsafe, or a row supplies ``protein_sequence`` without ``protein_path``.
+        unsafe, a row supplies ``protein_sequence`` without ``protein_path``, or per-row
+        ``pocket_center_{x,y,z}`` values are incomplete or non-finite.
     """
     path = Path(csv_path)
     if not path.is_file():
@@ -265,10 +386,10 @@ def load_batch_dataframe(
     """
     Parse a duck-typed DataFrame (e.g. ``pandas.DataFrame``) without importing pandas.
 
-    Matches ``name``, ``smiles``, ``protein_path``, and ``protein_sequence`` headers
-    case-insensitively while preserving exact original column names and order in
-    ``ComplexInput.row_data`` and ``results.csv``. ``None`` / ``NaN`` / ``<NA>`` / ``NaT``
-    cells are normalized to ``""``.
+    Matches ``name``, ``smiles``, ``protein_path``, ``protein_sequence``, ``ref_ligand``, and
+    ``pocket_center_{x,y,z}`` headers case-insensitively while preserving exact original
+    column names and order in ``ComplexInput.row_data`` and ``results.csv``. ``None`` /
+    ``NaN`` / ``<NA>`` / ``NaT`` cells are normalized to ``""``.
 
     :param df: Duck-typed DataFrame exposing ``columns`` and ``to_dict(orient="records")``.
     :param default_protein_path: Shared receptor ``.pdb`` path used for any row that omits
@@ -276,7 +397,8 @@ def load_batch_dataframe(
     :return: Tuple ``(entries, input_columns)`` preserving exact input row and column order.
     :raises TypeError: If ``df`` does not expose ``columns`` and ``to_dict``.
     :raises ValueError: If required columns/values are missing, molecule names are duplicate or
-        unsafe, or a row supplies ``protein_sequence`` without ``protein_path``.
+        unsafe, a row supplies ``protein_sequence`` without ``protein_path``, or per-row
+        ``pocket_center_{x,y,z}`` values are incomplete or non-finite.
     """
     if not (hasattr(df, "columns") and hasattr(df, "to_dict")):
         raise TypeError(

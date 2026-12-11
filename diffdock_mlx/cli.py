@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import math
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
@@ -13,11 +14,14 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from diffdock_mlx.config import (
+    POCKET_DEFAULT_INFERENCE_ARGS,
+    VALID_DOCKING_TYPES,
     VALID_PB_FILTERS,
     VALID_PB_MODES,
     VALID_VINA_SCORING_FUNCTIONS,
     InferenceConfig,
     ModelConfig,
+    _parse_pocket_center,
     load_inference_config,
 )
 
@@ -56,7 +60,7 @@ def _resolve_redock_ligand_file(ligand_input: str | Path) -> Path:
 
 @dataclass(frozen=True)
 class _PreparedReceptor:
-    """Cached receptor structures reused across batch ligands sharing one PDB."""
+    """Cached receptor structures reused across batch ligands sharing one PDB/pocket."""
 
     receptor: Any
     full_rec_x: Any
@@ -66,47 +70,101 @@ class _PreparedReceptor:
     receptor_mol: Any | None = None
 
 
-def _prepare_receptor_context(
-    protein_pdb: Path | str,
-    *,
+@dataclass(frozen=True)
+class _FullReceptorData:
+    """Cached full-length uncentered receptor, full-chain ESM-2, and optional PoseBusters Mol."""
+
+    receptor: Any
+    esm_embeddings: Any
+    receptor_mol: Any | None = None
+
+
+def _resolve_pocket_spec(
     eff_cfg: InferenceConfig,
-    score_model: Any,
+    *,
+    ref_ligand: Path | str | None = None,
+    pocket_center: Sequence[float] | str | None = None,
+) -> tuple[str | None, tuple[float, float, float] | None]:
+    """
+    Resolve effective ``(ref_ligand, pocket_center)`` with per-row/per-call precedence.
+
+    When either ``ref_ligand`` or ``pocket_center`` is explicitly provided for a row or call,
+    that specification overrides any shared pocket fields on ``eff_cfg`` rather than mixing a
+    per-row ``ref_ligand`` with a shared ``pocket_center`` (or vice versa).
+
+    :param eff_cfg: Resolved :class:`InferenceConfig`.
+    :param ref_ligand: Optional per-row or per-call reference ligand file path.
+    :param pocket_center: Optional per-row or per-call explicit 3D pocket center.
+    :return: Tuple ``(eff_ref_ligand, eff_pocket_center)``.
+    """
+    if ref_ligand is not None or pocket_center is not None:
+        raw_ref = str(ref_ligand).strip() if ref_ligand is not None else ""
+        eff_ref = raw_ref if raw_ref else None
+        eff_center = _parse_pocket_center(pocket_center) if pocket_center is not None else None
+        return eff_ref, eff_center
+    return eff_cfg.ref_ligand, eff_cfg.pocket_center
+
+
+def _validate_pocket_spec(
+    eff_ref: str | None,
+    eff_center: tuple[float, float, float] | None,
+    *,
+    context: str | None = None,
+) -> None:
+    """
+    Fail fast when pocket docking lacks both ``ref_ligand`` and ``pocket_center``.
+
+    :param eff_ref: Resolved reference ligand file path, or ``None``.
+    :param eff_center: Resolved explicit ``(x, y, z)`` pocket center, or ``None``.
+    :param context: Optional molecule/complex label for error formatting.
+    :raises ValueError: If both ``eff_ref`` and ``eff_center`` are ``None``.
+    """
+    if eff_ref is None and eff_center is None:
+        prefix = f"for {context!r}: " if context else ""
+        raise ValueError(
+            f"Pocket docking (type='pocket') requires either ref_ligand (--ref_ligand) "
+            f"or pocket_center (--pocket_center X,Y,Z) {prefix}"
+            "supply a 3D reference ligand file (.sdf/.mol2/.pdb/.pdbqt) or explicit X,Y,Z center."
+        )
+
+
+def _build_static_rec_graphs(
+    receptor: Any,
+    *,
     score_cfg: ModelConfig,
     conf_cfg: ModelConfig | None,
-) -> _PreparedReceptor:
-    """Parse receptor PDB, compute/load ESM-2 embeddings, and build static receptor graphs."""
-    import numpy as np
-
-    from diffdock_mlx.esm2.cache import compute_or_load_esm2_embeddings
+) -> tuple[Any, Any]:
+    """Build static intra-receptor graphs for score and optional confidence models."""
     from diffdock_mlx.featurization.graph import build_receptor_graph
-    from diffdock_mlx.featurization.protein import parse_receptor_pdb
-    from diffdock_mlx.nn.weights import resolve_esm2_model_dir
 
-    need_all_atoms = bool(conf_cfg.all_atoms) if conf_cfg is not None else False
-    receptor = parse_receptor_pdb(protein_pdb, all_atoms=need_all_atoms, center=True)
-
-    esm_embeddings = compute_or_load_esm2_embeddings(
-        chains=receptor.chain_sequences,
-        cache_dir=eff_cfg.esm2_cache_dir,
-        model_dir=resolve_esm2_model_dir(eff_cfg),
+    score_all_atoms = bool(score_cfg.all_atoms)
+    atom_radius = (
+        score_cfg.atom_radius
+        if score_all_atoms
+        else (conf_cfg.atom_radius if conf_cfg is not None else score_cfg.atom_radius)
     )
-
+    atom_max_neighbors = (
+        score_cfg.atom_max_neighbors
+        if score_all_atoms
+        else (
+            conf_cfg.atom_max_neighbors
+            if conf_cfg is not None
+            else score_cfg.atom_max_neighbors
+        )
+    )
     rec_graph = build_receptor_graph(
         receptor,
         receptor_radius=score_cfg.receptor_radius,
         c_alpha_max_neighbors=score_cfg.c_alpha_max_neighbors,
-        atom_radius=conf_cfg.atom_radius if conf_cfg is not None else score_cfg.atom_radius,
-        atom_max_neighbors=(
-            conf_cfg.atom_max_neighbors
-            if conf_cfg is not None
-            else score_cfg.atom_max_neighbors
-        ),
+        atom_radius=atom_radius,
+        atom_max_neighbors=atom_max_neighbors,
         knn_only_graph=score_cfg.knn_only_graph,
     )
     if conf_cfg is not None and (
         conf_cfg.receptor_radius != score_cfg.receptor_radius
         or conf_cfg.c_alpha_max_neighbors != score_cfg.c_alpha_max_neighbors
         or conf_cfg.knn_only_graph != score_cfg.knn_only_graph
+        or (score_all_atoms and conf_cfg.atom_max_neighbors != score_cfg.atom_max_neighbors)
     ):
         conf_rec_graph = build_receptor_graph(
             receptor,
@@ -118,6 +176,188 @@ def _prepare_receptor_context(
         )
     else:
         conf_rec_graph = rec_graph
+    return rec_graph, conf_rec_graph
+
+
+def _get_or_load_full_pocket_receptor(
+    protein_pdb: Path | str,
+    *,
+    eff_cfg: InferenceConfig,
+    receptor_cache: dict[Any, Any] | None = None,
+) -> _FullReceptorData:
+    """Parse full uncentered PDB, compute/load full-chain ESM-2, and load PoseBusters Mol once."""
+    from diffdock_mlx.esm2.cache import compute_or_load_esm2_embeddings
+    from diffdock_mlx.featurization.protein import parse_receptor_pdb
+    from diffdock_mlx.nn.weights import resolve_esm2_model_dir
+
+    resolved_pdb = Path(protein_pdb).expanduser().resolve()
+    full_key = (
+        "__full_pocket__",
+        resolved_pdb,
+        bool(eff_cfg.include_hetatm),
+        bool(eff_cfg.posebusters),
+    )
+    if receptor_cache is not None:
+        cached_full = receptor_cache.get(full_key)
+        if isinstance(cached_full, _FullReceptorData):
+            return cached_full
+
+    full_rec = parse_receptor_pdb(
+        protein_pdb,
+        all_atoms=True,
+        center=False,
+        include_hetatm=eff_cfg.include_hetatm,
+    )
+    full_esm = compute_or_load_esm2_embeddings(
+        chains=full_rec.chain_sequences,
+        cache_dir=eff_cfg.esm2_cache_dir,
+        model_dir=resolve_esm2_model_dir(eff_cfg),
+    )
+    receptor_mol: Any | None = None
+    if eff_cfg.posebusters:
+        from diffdock_mlx.io.posebusters import load_receptor_mol
+
+        receptor_mol = load_receptor_mol(protein_pdb)
+
+    entry = _FullReceptorData(
+        receptor=full_rec,
+        esm_embeddings=full_esm,
+        receptor_mol=receptor_mol,
+    )
+    if receptor_cache is not None:
+        receptor_cache[full_key] = entry
+    return entry
+
+
+def _prepare_receptor_context(
+    protein_pdb: Path | str,
+    *,
+    eff_cfg: InferenceConfig,
+    score_model: Any,
+    score_cfg: ModelConfig,
+    conf_cfg: ModelConfig | None,
+    ref_ligand: Path | str | None = None,
+    pocket_center: Sequence[float] | str | None = None,
+    ligand_coords: Any | None = None,
+    pocket_resolved: tuple[Any, float] | None = None,
+    receptor_cache: dict[Any, Any] | None = None,
+) -> _PreparedReceptor:
+    """
+    Parse receptor PDB, compute/load full-chain ESM-2, optionally crop pocket, and build graphs.
+
+    In blind mode (``eff_cfg.type == "blind"``), preserves the exact DiffDock-L whole-protein
+    parsing, centering, ESM-2, and receptor-embedding precomputation path. In pocket mode
+    (``eff_cfg.type == "pocket"``), parses the full uncentered receptor and computes full-chain
+    ESM-2 embeddings first (reusing full-chain SHA-256 caches across pockets), crops to
+    ``pocket_radius + pocket_buffer`` around the resolved pocket center, and loads the
+    PoseBusters receptor molecule against the full un-cropped ``protein_pdb``.
+
+    :param protein_pdb: Path to input rigid receptor ``.pdb`` file.
+    :param eff_cfg: Resolved :class:`InferenceConfig`.
+    :param score_model: Loaded score model instance.
+    :param score_cfg: Score :class:`ModelConfig`.
+    :param conf_cfg: Optional confidence :class:`ModelConfig`.
+    :param ref_ligand: Optional per-row/per-call reference ligand file override.
+    :param pocket_center: Optional per-row/per-call explicit 3D pocket center override.
+    :param ligand_coords: Optional ``(N_lig, 3)`` conformer coordinates used in Mode B when
+        only an explicit ``pocket_center`` is supplied without ``ref_ligand``.
+    :param pocket_resolved: Optional pre-computed ``(pocket_center_raw, pocket_radius)`` tuple.
+    :param receptor_cache: Optional shared cache dict storing full-receptor entries for reuse
+        across pockets on the same PDB.
+    :return: Prepared :class:`_PreparedReceptor` context.
+    :raises ValueError: If ``eff_cfg.type == "pocket"`` and neither ``ref_ligand`` nor
+        ``pocket_center`` is provided.
+    """
+    import numpy as np
+
+    need_all_atoms = bool(score_cfg.all_atoms) or (
+        bool(conf_cfg.all_atoms) if conf_cfg is not None else False
+    )
+
+    if eff_cfg.type == "pocket":
+        from diffdock_mlx.featurization.protein import (
+            crop_receptor_to_pocket,
+            resolve_pocket_center,
+        )
+
+        eff_ref, eff_center = _resolve_pocket_spec(
+            eff_cfg,
+            ref_ligand=ref_ligand,
+            pocket_center=pocket_center,
+        )
+        _validate_pocket_spec(eff_ref, eff_center)
+
+        full_data = _get_or_load_full_pocket_receptor(
+            protein_pdb,
+            eff_cfg=eff_cfg,
+            receptor_cache=receptor_cache,
+        )
+        if pocket_resolved is not None:
+            pocket_center_raw, pocket_radius = pocket_resolved
+        else:
+            pocket_center_raw, pocket_radius = resolve_pocket_center(
+                ref_ligand=eff_ref,
+                pocket_center=eff_center,
+                receptor=full_data.receptor,
+                pocket_cutoff=score_cfg.pocket_cutoff,
+                ligand_coords=ligand_coords if eff_ref is None else None,
+            )
+
+        cropped_rec, cropped_esm = crop_receptor_to_pocket(
+            full_data.receptor,
+            full_data.esm_embeddings,
+            pocket_center_raw,
+            pocket_radius,
+            pocket_buffer=eff_cfg.pocket_buffer,
+        )
+        rec_graph, conf_rec_graph = _build_static_rec_graphs(
+            cropped_rec,
+            score_cfg=score_cfg,
+            conf_cfg=conf_cfg,
+        )
+        full_rec_x = np.concatenate(
+            [
+                cropped_rec.residue_features.astype(np.float32),
+                cropped_esm.astype(np.float32),
+            ],
+            axis=1,
+        )
+        rec_emb_cache = (
+            None
+            if eff_cfg.no_model
+            else score_model.maybe_precompute_receptor(
+                full_rec_x,
+                cropped_rec.ca_coords,
+                rec_graph.rec_edge_index,
+                bucket_pad=True,
+            )
+        )
+        return _PreparedReceptor(
+            receptor=cropped_rec,
+            full_rec_x=full_rec_x,
+            rec_graph=rec_graph,
+            conf_rec_graph=conf_rec_graph,
+            rec_emb_cache=rec_emb_cache,
+            receptor_mol=full_data.receptor_mol,
+        )
+
+    from diffdock_mlx.esm2.cache import compute_or_load_esm2_embeddings
+    from diffdock_mlx.featurization.protein import parse_receptor_pdb
+    from diffdock_mlx.nn.weights import resolve_esm2_model_dir
+
+    receptor = parse_receptor_pdb(protein_pdb, all_atoms=need_all_atoms, center=True)
+
+    esm_embeddings = compute_or_load_esm2_embeddings(
+        chains=receptor.chain_sequences,
+        cache_dir=eff_cfg.esm2_cache_dir,
+        model_dir=resolve_esm2_model_dir(eff_cfg),
+    )
+
+    rec_graph, conf_rec_graph = _build_static_rec_graphs(
+        receptor,
+        score_cfg=score_cfg,
+        conf_cfg=conf_cfg,
+    )
 
     full_rec_x = np.concatenate(
         [
@@ -151,6 +391,103 @@ def _prepare_receptor_context(
     )
 
 
+def _get_or_prepare_receptor_context(
+    protein_pdb: Path | str,
+    *,
+    eff_cfg: InferenceConfig,
+    score_model: Any,
+    score_cfg: ModelConfig,
+    conf_cfg: ModelConfig | None,
+    receptor_cache: dict[Any, Any] | None = None,
+    ref_ligand: Path | str | None = None,
+    pocket_center: Sequence[float] | str | None = None,
+    ligand_coords: Any | None = None,
+) -> _PreparedReceptor:
+    """Look up or build a cached :class:`_PreparedReceptor` for blind or pocket docking."""
+    resolved_pdb = Path(protein_pdb).expanduser().resolve()
+    need_all_atoms = bool(score_cfg.all_atoms) or (
+        bool(conf_cfg.all_atoms) if conf_cfg is not None else False
+    )
+    need_pb_rec = bool(eff_cfg.posebusters)
+
+    if eff_cfg.type == "pocket":
+        eff_ref, eff_center = _resolve_pocket_spec(
+            eff_cfg,
+            ref_ligand=ref_ligand,
+            pocket_center=pocket_center,
+        )
+        _validate_pocket_spec(eff_ref, eff_center)
+
+        pocket_resolved: tuple[Any, float] | None = None
+        if eff_center is None:
+            assert eff_ref is not None
+            pocket_key: Any = ("ref_ligand", str(Path(eff_ref).expanduser().resolve()))
+        else:
+            from diffdock_mlx.featurization.protein import resolve_pocket_center
+
+            pocket_center_raw, pocket_radius = resolve_pocket_center(
+                ref_ligand=eff_ref,
+                pocket_center=eff_center,
+                receptor=None,
+                pocket_cutoff=score_cfg.pocket_cutoff,
+                ligand_coords=ligand_coords if eff_ref is None else None,
+            )
+            pocket_resolved = (pocket_center_raw, pocket_radius)
+            pocket_key = (
+                "center",
+                round(float(eff_center[0]), 4),
+                round(float(eff_center[1]), 4),
+                round(float(eff_center[2]), 4),
+                round(float(pocket_radius), 4),
+            )
+
+        cache_key: Any = (
+            resolved_pdb,
+            pocket_key,
+            float(eff_cfg.pocket_buffer),
+            bool(eff_cfg.include_hetatm),
+            need_all_atoms,
+            need_pb_rec,
+        )
+        if receptor_cache is not None:
+            cached = receptor_cache.get(cache_key)
+            if isinstance(cached, _PreparedReceptor):
+                return cached
+
+        prepared = _prepare_receptor_context(
+            protein_pdb,
+            eff_cfg=eff_cfg,
+            score_model=score_model,
+            score_cfg=score_cfg,
+            conf_cfg=conf_cfg,
+            ref_ligand=eff_ref,
+            pocket_center=eff_center,
+            ligand_coords=ligand_coords,
+            pocket_resolved=pocket_resolved,
+            receptor_cache=receptor_cache,
+        )
+        if receptor_cache is not None:
+            receptor_cache[cache_key] = prepared
+        return prepared
+
+    cache_key = (resolved_pdb, need_all_atoms, need_pb_rec)
+    if receptor_cache is not None:
+        cached = receptor_cache.get(cache_key)
+        if isinstance(cached, _PreparedReceptor):
+            return cached
+
+    prepared = _prepare_receptor_context(
+        protein_pdb,
+        eff_cfg=eff_cfg,
+        score_model=score_model,
+        score_cfg=score_cfg,
+        conf_cfg=conf_cfg,
+    )
+    if receptor_cache is not None:
+        receptor_cache[cache_key] = prepared
+    return prepared
+
+
 def _dock_complex_detailed(
     protein_pdb: Path | str,
     ligand_input: str | Path,
@@ -165,49 +502,18 @@ def _dock_complex_detailed(
     conf_cfg: ModelConfig | None = None,
     skip_confidence: bool = False,
     prepared_receptor: _PreparedReceptor | None = None,
+    receptor_cache: dict[Any, Any] | None = None,
+    ref_ligand: Path | str | None = None,
+    pocket_center: Sequence[float] | str | None = None,
     sdf_writer: Any | None = None,
 ) -> list[PoseResult]:
     """Internal docking helper returning detailed ``PoseResult`` records."""
-    import mlx.core as mx
-    import numpy as np
-
-    from diffdock_mlx.diffusion import so3, torus
-    from diffdock_mlx.diffusion.sampler import (
-        make_sample_rng,
-        randomize_position,
-        reverse_diffusion_step,
-    )
-    from diffdock_mlx.diffusion.schedules import (
-        get_step_dt,
-        get_t_schedule,
-        t_to_sigma,
-    )
-    from diffdock_mlx.featurization.graph import (
-        build_confidence_graph,
-        build_score_graph,
-    )
-    from diffdock_mlx.featurization.ligand import prepare_ligand_conformer
-    from diffdock_mlx.io.sdf import (
-        extract_primary_confidence,
-        validate_complex_name,
-        write_poses_sdf,
-    )
-    from diffdock_mlx.nn.confidence_model import (
-        prepare_confidence_inputs_batch,
-        prepare_confidence_inputs_from_graph,
-    )
-    from diffdock_mlx.nn.score_model import (
-        prepare_score_inputs_batch,
-        prepare_score_inputs_from_graph,
-    )
-    from diffdock_mlx.nn.weights import (
-        load_score_and_confidence_models,
-        resolve_model_dirs,
-    )
+    from diffdock_mlx.io.sdf import validate_complex_name
 
     safe_id = validate_complex_name(complex_id)
     eff_cfg = cfg if cfg is not None else load_inference_config()
     eff_seed = seed if seed is not None else eff_cfg.seed
+    eff_skip_conf = bool(skip_confidence or eff_cfg.skip_confidence)
 
     # Fail fast if redock/redock_fast is requested without an existing 3D reference ligand file
     redock_true_ligand: Path | None = (
@@ -216,23 +522,47 @@ def _dock_complex_detailed(
         else None
     )
 
-    # 1. Resolve & load score + confidence models if not pre-loaded by caller
-    if score_model is None or score_cfg is None or (
-        not skip_confidence and (conf_model is None or conf_cfg is None)
-    ):
-        score_dir, conf_dir = resolve_model_dirs(
-            eff_cfg, require_confidence=not skip_confidence
+    eff_ref_ligand: str | None = None
+    eff_pocket_center: tuple[float, float, float] | None = None
+    if eff_cfg.type == "pocket" and prepared_receptor is None:
+        eff_ref_ligand, eff_pocket_center = _resolve_pocket_spec(
+            eff_cfg,
+            ref_ligand=ref_ligand,
+            pocket_center=pocket_center,
         )
+        _validate_pocket_spec(eff_ref_ligand, eff_pocket_center, context=safe_id)
+
+    import mlx.core as mx
+    import numpy as np
+
+    from diffdock_mlx.diffusion.sampler import sample_poses
+    from diffdock_mlx.featurization.graph import build_confidence_graph
+    from diffdock_mlx.featurization.ligand import prepare_ligand_conformer
+    from diffdock_mlx.io.sdf import (
+        extract_primary_confidence,
+        write_poses_sdf,
+    )
+    from diffdock_mlx.nn.confidence_model import (
+        prepare_confidence_inputs_batch,
+        prepare_confidence_inputs_from_graph,
+    )
+    from diffdock_mlx.nn.weights import load_score_and_confidence_models
+
+    # 1. Resolve & load score + optional confidence models if not pre-loaded by caller
+    if score_model is None or score_cfg is None or (
+        not eff_skip_conf and (conf_model is None or conf_cfg is None)
+    ):
         loaded_score, loaded_score_cfg, loaded_conf, loaded_conf_cfg = (
             load_score_and_confidence_models(
-                score_dir, None if skip_confidence else conf_dir
+                eff_cfg,
+                load_confidence=not eff_skip_conf,
             )
         )
         if score_model is None:
             score_model = loaded_score
         if score_cfg is None:
             score_cfg = loaded_score_cfg
-        if not skip_confidence:
+        if not eff_skip_conf:
             if conf_model is None:
                 conf_model = loaded_conf
             if conf_cfg is None:
@@ -241,20 +571,37 @@ def _dock_complex_detailed(
     s_cfg = score_cfg
     c_cfg = (
         conf_cfg
-        if (not skip_confidence and conf_model is not None and conf_cfg is not None)
+        if (not eff_skip_conf and conf_model is not None and conf_cfg is not None)
         else None
     )
 
-    # 2. Reuse cached receptor context or prepare it once for this protein
+    # 2. Prepare H-stripped RDKit ETKDGv3 + MMFF ligand conformer & rotatable bond masks
+    #    (computed before pocket cropping so Mode B explicit pocket_center can derive circumradius)
+    ligand = prepare_ligand_conformer(
+        str(ligand_input),
+        remove_hs=s_cfg.remove_hs,
+        regenerate_conformer=True,
+        seed=eff_seed,
+    )
+
+    # 3. Reuse cached receptor/pocket context or prepare it once for this protein/pocket
     rec_ctx = (
         prepared_receptor
         if prepared_receptor is not None
-        else _prepare_receptor_context(
+        else _get_or_prepare_receptor_context(
             protein_pdb,
             eff_cfg=eff_cfg,
             score_model=score_model,
             score_cfg=s_cfg,
             conf_cfg=c_cfg,
+            receptor_cache=receptor_cache,
+            ref_ligand=eff_ref_ligand,
+            pocket_center=eff_pocket_center,
+            ligand_coords=(
+                ligand.pos
+                if (eff_cfg.type == "pocket" and eff_ref_ligand is None)
+                else None
+            ),
         )
     )
     receptor = rec_ctx.receptor
@@ -263,148 +610,25 @@ def _dock_complex_detailed(
     conf_rec_graph = rec_ctx.conf_rec_graph
     rec_emb_cache = rec_ctx.rec_emb_cache
 
-    # 3. Prepare H-stripped RDKit ETKDGv3 + MMFF ligand conformer & rotatable bond masks
-    ligand = prepare_ligand_conformer(
-        str(ligand_input),
-        remove_hs=s_cfg.remove_hs,
-        regenerate_conformer=True,
+    # 4-5. Initialize N poses and run reverse diffusion (blind CGModel or pocket AllAtomScoreModel)
+    poses = sample_poses(
+        score_model=score_model,
+        score_cfg=s_cfg,
+        ligand=ligand,
+        receptor=receptor,
+        rec_graph=rec_graph,
+        full_rec_x=full_rec_x,
+        cfg=eff_cfg,
+        complex_id=safe_id,
         seed=eff_seed,
+        rec_emb_cache=rec_emb_cache,
     )
-
-    # 4. Initialize N poses in the origin-centered frame with deterministic per-sample RNGs
-    n_samples = int(eff_cfg.poses)
-    sample_rngs = [make_sample_rng(eff_seed, safe_id, i) for i in range(n_samples)]
-    poses: list[np.ndarray] = [
-        randomize_position(
-            ligand.pos,
-            receptor.ca_coords,
-            tr_sigma_max=s_cfg.tr_sigma_max,
-            initial_noise_std_proportion=eff_cfg.initial_noise_std_proportion,
-            no_torsion=s_cfg.no_torsion,
-            no_random=eff_cfg.no_random,
-            choose_residue=eff_cfg.choose_residue,
-            edge_index=ligand.edge_index,
-            edge_mask=ligand.edge_mask,
-            mask_rotate=ligand.mask_rotate,
-            rng=sample_rngs[i],
-        )
-        for i in range(n_samples)
-    ]
-
-    # 5. Reverse diffusion loop (Euler-Maruyama SDE or probability-flow ODE)
-    eff_batch = max(1, min(int(eff_cfg.batch_size), n_samples))
-    k_rot = int(ligand.num_rot_bonds)
-    t_schedule = get_t_schedule(
-        sigma_schedule=eff_cfg.sigma_schedule,
-        inference_steps=eff_cfg.inference_steps,
-        inf_sched_alpha=eff_cfg.inf_sched_alpha,
-        inf_sched_beta=eff_cfg.inf_sched_beta,
-    )
-    actual_steps = eff_cfg.effective_steps
-
-    for step_idx in range(actual_steps):
-        t_cur = float(t_schedule[step_idx])
-        dt = get_step_dt(t_schedule, step_idx, actual_steps)
-        tr_sigma, rot_sigma, tor_sigma = t_to_sigma(t_cur, s_cfg)
-        tr_sig_f, rot_sig_f, tor_sig_f = float(tr_sigma), float(rot_sigma), float(tor_sigma)
-
-        is_final = step_idx == actual_steps - 1
-        no_noise = bool(
-            eff_cfg.ode
-            or eff_cfg.no_random
-            or (eff_cfg.no_final_step_noise and is_final)
-        )
-
-        # Look up per-step IGSO(3) & torus score norms once outside mx.compile
-        so3_sn = float(np.asarray(so3.score_norm(rot_sig_f)).reshape(-1)[0])
-        torus_sn = float(np.asarray(torus.score_norm(tor_sig_f)).reshape(-1)[0])
-
-        for start in range(0, n_samples, eff_batch):
-            chunk = range(start, min(start + eff_batch, n_samples))
-            if eff_cfg.no_model:
-                tr_np = np.zeros((len(chunk), 3), dtype=np.float32)
-                rot_np = np.zeros((len(chunk), 3), dtype=np.float32)
-                tor_np = np.zeros((len(chunk) * k_rot,), dtype=np.float32)
-            else:
-                step_graphs = [
-                    build_score_graph(
-                        ligand=ligand,
-                        receptor=receptor,
-                        receptor_graph=rec_graph,
-                        lig_pos=poses[idx],
-                        tr_sigma=tr_sig_f,
-                        lig_max_radius=s_cfg.max_radius,
-                        dynamic_max_cross=s_cfg.dynamic_max_cross,
-                        cross_max_distance=s_cfg.cross_max_distance,
-                        cross_cutoff_weight=s_cfg.cross_cutoff_weight,
-                        cross_cutoff_bias=s_cfg.cross_cutoff_bias,
-                        crop_beyond_cutoff=s_cfg.crop_beyond,
-                    )
-                    for idx in chunk
-                ]
-                if len(step_graphs) == 1:
-                    step_inputs = prepare_score_inputs_from_graph(
-                        step_graph=step_graphs[0],
-                        ligand=ligand,
-                        t_tr=t_cur,
-                        t_rot=t_cur,
-                        t_tor=t_cur,
-                        tr_sigma=tr_sig_f,
-                        rot_sigma=rot_sig_f,
-                        tor_sigma=tor_sig_f,
-                        so3_score_norm=so3_sn,
-                        torus_score_norm=torus_sn,
-                        rec_cache=rec_emb_cache,
-                        full_rec_x=full_rec_x,
-                        bucket_pad=True,
-                    )
-                else:
-                    step_inputs = prepare_score_inputs_batch(
-                        step_graphs=step_graphs,
-                        ligand=ligand,
-                        t_tr=t_cur,
-                        t_rot=t_cur,
-                        t_tor=t_cur,
-                        tr_sigma=tr_sig_f,
-                        rot_sigma=rot_sig_f,
-                        tor_sigma=tor_sig_f,
-                        so3_score_norm=so3_sn,
-                        torus_score_norm=torus_sn,
-                        rec_cache=rec_emb_cache,
-                        full_rec_x=full_rec_x,
-                        bucket_pad=True,
-                    )
-                tr_scores, rot_scores, tor_scores = score_model.compiled_forward(
-                    step_inputs
-                )
-                mx.eval(tr_scores, rot_scores, tor_scores)
-                tr_np = np.asarray(tr_scores)
-                rot_np = np.asarray(rot_scores)
-                tor_np = np.asarray(tor_scores)
-
-            for j, idx in enumerate(chunk):
-                tor_j = (
-                    tor_np[j * k_rot : (j + 1) * k_rot]
-                    if (k_rot > 0 and tor_np.size > 0)
-                    else tor_np[:0]
-                )
-                poses[idx] = reverse_diffusion_step(
-                    pos=poses[idx],
-                    scores=(tr_np[j], rot_np[j], tor_j),
-                    sigmas=(tr_sig_f, rot_sig_f, tor_sig_f),
-                    dt=dt,
-                    cfg=eff_cfg,
-                    score_cfg=s_cfg,
-                    no_noise=no_noise,
-                    edge_index=ligand.edge_index,
-                    edge_mask=ligand.edge_mask,
-                    mask_rotate=ligand.mask_rotate,
-                    rng=sample_rngs[idx],
-                )
+    n_samples = len(poses)
+    eff_batch = max(1, min(int(eff_cfg.batch_size), max(1, n_samples)))
 
     # 6. All-atom confidence scoring (at t=0 with dynamic_max_cross=20 Å)
     confidences: list[float] | None
-    if not skip_confidence and conf_model is not None and c_cfg is not None:
+    if not eff_skip_conf and conf_model is not None and c_cfg is not None:
         confidences = []
         for start in range(0, n_samples, eff_batch):
             chunk = range(start, min(start + eff_batch, n_samples))
@@ -448,7 +672,7 @@ def _dock_complex_detailed(
     else:
         confidences = None
 
-    # 7. Metal-accelerated VinaMetal in-place rescoring (zero coordinate movement)
+    # 7. Metal-accelerated VinaMetal in-place rescoring on full un-cropped PDB (0.0 Å movement)
     vina_scores = None
     if eff_cfg.vina_score or eff_cfg.rank_by == "vina":
         from diffdock_mlx.io.vina import score_poses_vinametal
@@ -462,7 +686,7 @@ def _dock_complex_detailed(
             remove_hs=s_cfg.remove_hs,
         )
 
-    # 7b. PoseBusters physical/chemical pose validation (zero coordinate movement)
+    # 7b. PoseBusters physical/chemical pose validation on full un-cropped PDB (0.0 Å movement)
     pb_results = None
     if eff_cfg.posebusters and poses:
         from diffdock_mlx.io.posebusters import evaluate_poses_posebusters
@@ -482,7 +706,15 @@ def _dock_complex_detailed(
             true_ligand=redock_true_ligand,
         )
 
-    # 8. Uncenter (+ receptor.original_center), rank/filter, embed SDF metadata, and write poses
+    # 8. Score-only ranking fallback, uncenter (+ receptor.original_center), and write SDF
+    eff_rank_by = eff_cfg.rank_by
+    if confidences is None and eff_rank_by == "confidence" and vina_scores is not None:
+        eff_rank_by = "vina"
+        logger.info(
+            "Confidence model unavailable; falling back from rank_by='confidence' "
+            "to rank_by='vina'."
+        )
+
     return write_poses_sdf(
         rdkit_mol=ligand.rdkit_mol,
         poses=poses,
@@ -494,7 +726,7 @@ def _dock_complex_detailed(
         vina_scores=vina_scores,
         pb_results=pb_results,
         pb_filter=eff_cfg.pb_filter if pb_results is not None else "none",
-        rank_by=eff_cfg.rank_by,
+        rank_by=eff_rank_by,
         writer=sdf_writer,
     )
 
@@ -507,6 +739,10 @@ def dock_complex(
     *,
     complex_id: str = "complex",
     seed: int | None = None,
+    ref_ligand: Path | str | None = None,
+    pocket_center: tuple[float, float, float] | None = None,
+    pocket_buffer: float | None = None,
+    include_hetatm: bool | None = None,
     score_model: Any | None = None,
     score_cfg: ModelConfig | None = None,
     conf_model: Any | None = None,
@@ -514,7 +750,7 @@ def dock_complex(
     skip_confidence: bool = False,
 ) -> list[tuple[float, Path]]:
     """
-    Run full blind molecular docking for a single protein-ligand complex.
+    Run full blind or pocket-targeted molecular docking for a single protein-ligand complex.
 
     :param protein_pdb: Path to input rigid single- or multi-chain receptor ``.pdb`` file.
     :param ligand_input: Ligand SMILES string or path to ``.sdf`` / ``.mol2`` / ``.pdb`` file.
@@ -522,7 +758,14 @@ def dock_complex(
     :param cfg: Optional :class:`InferenceConfig` (defaults to bundled ``default_inference_args.yaml``).
     :param complex_id: Identifier for the output filename and deterministic per-sample RNG seeding.
     :param seed: Optional base integer seed (overrides ``cfg.seed`` when provided).
-    :param score_model: Optional pre-loaded ``DiffDockScoreModel`` (reused across CSV batches).
+    :param ref_ligand: Optional 3D reference ligand file (``.sdf``/``.mol2``/``.pdb``/``.pdbqt``)
+        defining the binding pocket when ``cfg.type == "pocket"`` (primary pocket input).
+    :param pocket_center: Optional explicit 3D pocket center ``(x, y, z)`` in raw PDB Ångströms
+        when ``cfg.type == "pocket"`` (secondary fallback).
+    :param pocket_buffer: Optional spatial buffer override in Ångströms added to pocket radius.
+    :param include_hetatm: Optional override to retain non-water ``HETATM``/cofactor heavy atoms
+        within 10 Å of pocket C-alpha atoms during pocket cropping.
+    :param score_model: Optional pre-loaded score model (reused across CSV batches).
     :param score_cfg: Optional pre-loaded score :class:`ModelConfig` / parameter mapping.
     :param conf_model: Optional pre-loaded ``DiffDockConfidenceModel``.
     :param conf_cfg: Optional pre-loaded confidence :class:`ModelConfig` / parameter mapping.
@@ -534,11 +777,26 @@ def dock_complex(
 
     safe_id = validate_complex_name(complex_id)
     target_sdf = Path(out_dir) / f"{safe_id}.sdf"
+    eff_cfg = (
+        _apply_runtime_overrides(
+            cfg,
+            out_dir=out_dir,
+            ref_ligand=ref_ligand,
+            pocket_center=pocket_center,
+            pocket_buffer=pocket_buffer,
+            include_hetatm=include_hetatm,
+        )
+        if any(
+            v is not None
+            for v in (ref_ligand, pocket_center, pocket_buffer, include_hetatm)
+        )
+        else cfg
+    )
     pose_results = _dock_complex_detailed(
         protein_pdb=protein_pdb,
         ligand_input=ligand_input,
         sdf_path=target_sdf,
-        cfg=cfg,
+        cfg=eff_cfg,
         complex_id=safe_id,
         seed=seed,
         score_model=score_model,
@@ -576,7 +834,7 @@ def _load_batch_inputs(
         return load_batch_csv(ligands, default_protein_path=default_protein_path)
     raise TypeError(
         "ligands must be a DataFrame-like object (with 'columns' and 'to_dict') "
-        f"or a CSV path (str | Path), got {type(ligands).__name__}"
+        f"or a CSV path (str | Path), got {ligands.__class__.__name__}"
     )
 
 
@@ -604,6 +862,10 @@ def _apply_runtime_overrides(
     vina_score: bool | None = None,
     vina_sf: str | None = None,
     rank_by: str | None = None,
+    ref_ligand: Path | str | None = None,
+    pocket_center: Sequence[float] | str | None = None,
+    pocket_buffer: float | None = None,
+    include_hetatm: bool | None = None,
 ) -> InferenceConfig:
     overrides: dict[str, Any] = {"out_dir": str(out_dir)}
     if protein_pdb is not None:
@@ -626,10 +888,33 @@ def _apply_runtime_overrides(
         overrides["rank_by"] = rank_by
         if str(rank_by).strip().lower() == "vina" and vina_score is None:
             overrides["vina_score"] = True
+    if ref_ligand is not None and pocket_center is None:
+        overrides["ref_ligand"] = str(ref_ligand)
+        overrides["pocket_center"] = None
+    elif pocket_center is not None and ref_ligand is None:
+        overrides["pocket_center"] = _parse_pocket_center(pocket_center)
+        overrides["ref_ligand"] = None
+    elif ref_ligand is not None and pocket_center is not None:
+        overrides["ref_ligand"] = str(ref_ligand)
+        overrides["pocket_center"] = _parse_pocket_center(pocket_center)
+    if pocket_buffer is not None:
+        overrides["pocket_buffer"] = float(pocket_buffer)
+    if include_hetatm is not None:
+        overrides["include_hetatm"] = bool(include_hetatm)
 
     if cfg is None:
         return load_inference_config(cli_overrides=overrides)
     return replace(cfg, **overrides)
+
+
+def _format_top_pose_log_metric(pose_results: Sequence[PoseResult]) -> str:
+    """Format the primary ranking metric for concise per-complex completion logging."""
+    top = pose_results[0]
+    if top.confidence is not None:
+        return f"top confidence={top.confidence:.2f} -> {top.sdf_path}"
+    if top.vina_affinity is not None:
+        return f"top vina={top.vina_affinity:.2f} kcal/mol -> {top.sdf_path}"
+    return f"-> {top.sdf_path}"
 
 
 def _run_batch_entries(
@@ -644,7 +929,7 @@ def _run_batch_entries(
     conf_model: Any | None = None,
     conf_cfg: ModelConfig | None = None,
     skip_confidence: bool = False,
-    receptor_cache: dict[tuple[Path, bool, bool], _PreparedReceptor] | None = None,
+    receptor_cache: dict[Any, Any] | None = None,
 ) -> dict[str, list[tuple[float, Path]]]:
     """
     Execute batch docking over parsed ``ComplexInput`` entries with shared model and receptor cache.
@@ -654,16 +939,28 @@ def _run_batch_entries(
     :param cfg: Resolved :class:`InferenceConfig`.
     :param out_root: Output directory for docked ``.sdf`` files.
     :param csv_out_path: Destination path for incremental ``results.csv`` output.
-    :param score_model: Optional pre-loaded ``DiffDockScoreModel``.
+    :param score_model: Optional pre-loaded score model.
     :param score_cfg: Optional pre-loaded score :class:`ModelConfig`.
     :param conf_model: Optional pre-loaded ``DiffDockConfidenceModel``.
     :param conf_cfg: Optional pre-loaded confidence :class:`ModelConfig`.
     :param skip_confidence: If ``True``, skip confidence model loading and scoring.
-    :param receptor_cache: Optional shared cache mapping ``(resolved_pdb, need_all_atoms)`` to
-        prepared receptor contexts.
+    :param receptor_cache: Optional shared cache storing prepared receptor/pocket contexts.
     :return: Mapping of complex name to ranked ``(confidence, sdf_path)`` tuples.
+    :raises ValueError: If ``cfg.type == "pocket"`` and any entry lacks both per-row and
+        shared ``ref_ligand`` / ``pocket_center``.
     """
     from diffdock_mlx.io.sdf import BatchResultsCSVWriter, validate_complex_name
+
+    eff_skip_conf = bool(skip_confidence or cfg.skip_confidence)
+
+    if cfg.type == "pocket":
+        for entry in entries:
+            eff_ref, eff_center = _resolve_pocket_spec(
+                cfg,
+                ref_ligand=getattr(entry, "ref_ligand", None),
+                pocket_center=getattr(entry, "pocket_center", None),
+            )
+            _validate_pocket_spec(eff_ref, eff_center, context=entry.complex_name)
 
     all_results: dict[str, list[tuple[float, Path]]] = {}
     with BatchResultsCSVWriter(csv_out_path, input_columns) as csv_writer:
@@ -671,41 +968,28 @@ def _run_batch_entries(
             return all_results
 
         if score_model is None or score_cfg is None or (
-            not skip_confidence and (conf_model is None or conf_cfg is None)
+            not eff_skip_conf and (conf_model is None or conf_cfg is None)
         ):
-            from diffdock_mlx.nn.weights import (
-                load_score_and_confidence_models,
-                resolve_model_dirs,
-            )
+            from diffdock_mlx.nn.weights import load_score_and_confidence_models
 
-            score_dir, conf_dir = resolve_model_dirs(
-                cfg, require_confidence=not skip_confidence
-            )
             loaded_score, loaded_score_cfg, loaded_conf, loaded_conf_cfg = (
                 load_score_and_confidence_models(
-                    score_dir, None if skip_confidence else conf_dir
+                    cfg,
+                    load_confidence=not eff_skip_conf,
                 )
             )
             if score_model is None:
                 score_model = loaded_score
             if score_cfg is None:
                 score_cfg = loaded_score_cfg
-            if not skip_confidence:
+            if not eff_skip_conf:
                 if conf_model is None:
                     conf_model = loaded_conf
                 if conf_cfg is None:
                     conf_cfg = loaded_conf_cfg
 
-        c_cfg = (
-            conf_cfg
-            if (not skip_confidence and conf_model is not None and conf_cfg is not None)
-            else None
-        )
-        need_all_atoms = bool(c_cfg.all_atoms) if c_cfg is not None else False
-        need_pb_rec = bool(cfg.posebusters)
-        active_cache: dict[tuple[Path, bool, bool], _PreparedReceptor] = (
-            receptor_cache if receptor_cache is not None else {}
-        )
+        row_skip_conf = bool(eff_skip_conf or conf_model is None or conf_cfg is None)
+        active_cache: dict[Any, Any] = receptor_cache if receptor_cache is not None else {}
 
         shared_writer: Any | None = None
         combined_sdf = out_root / "docked_poses.sdf"
@@ -729,18 +1013,6 @@ def _run_batch_entries(
                         else (out_root / f"{safe_name}.sdf")
                     )
                     try:
-                        cache_key = (entry.protein_path.resolve(), need_all_atoms, need_pb_rec)
-                        prepared_rec = active_cache.get(cache_key)
-                        if prepared_rec is None:
-                            prepared_rec = _prepare_receptor_context(
-                                entry.protein_path,
-                                eff_cfg=cfg,
-                                score_model=score_model,
-                                score_cfg=score_cfg,
-                                conf_cfg=c_cfg,
-                            )
-                            active_cache[cache_key] = prepared_rec
-
                         pose_results = _dock_complex_detailed(
                             protein_pdb=entry.protein_path,
                             ligand_input=entry.ligand,
@@ -752,8 +1024,10 @@ def _run_batch_entries(
                             score_cfg=score_cfg,
                             conf_model=conf_model,
                             conf_cfg=conf_cfg,
-                            skip_confidence=skip_confidence,
-                            prepared_receptor=prepared_rec,
+                            skip_confidence=row_skip_conf,
+                            receptor_cache=active_cache,
+                            ref_ligand=getattr(entry, "ref_ligand", None),
+                            pocket_center=getattr(entry, "pocket_center", None),
                             sdf_writer=shared_writer,
                         )
                     except Exception as exc:  # noqa: BLE001
@@ -777,14 +1051,12 @@ def _run_batch_entries(
                         for r in pose_results
                     ]
                     all_results[safe_name] = ranked
-                    if ranked:
-                        top_score, top_path = ranked[0]
+                    if pose_results:
                         logger.info(
-                            "Docked %s: %d poses written (top confidence=%.2f -> %s)",
+                            "Docked %s: %d poses written (%s)",
                             safe_name,
-                            len(ranked),
-                            top_score,
-                            top_path,
+                            len(pose_results),
+                            _format_top_pose_log_metric(pose_results),
                         )
                     elif cfg.posebusters and cfg.pb_filter == "drop":
                         logger.info(
@@ -814,6 +1086,10 @@ def dock_batch(
     vina_score: bool | None = None,
     vina_sf: str | None = None,
     rank_by: str | None = None,
+    ref_ligand: Path | str | None = None,
+    pocket_center: tuple[float, float, float] | None = None,
+    pocket_buffer: float | None = None,
+    include_hetatm: bool | None = None,
     score_model: Any | None = None,
     score_cfg: ModelConfig | None = None,
     conf_model: Any | None = None,
@@ -823,9 +1099,10 @@ def dock_batch(
     Dock a batch of ligands from a ``pandas.DataFrame`` or ``.csv`` file.
 
     Accepts either a duck-typed DataFrame (requiring case-insensitive ``name`` and
-    ``smiles`` columns plus optional ``protein_path`` / extra metadata columns) or a
-    path to a batch CSV file. Writes multi-pose ``.sdf`` files (``<name>.sdf`` or
-    combined ``docked_poses.sdf``) and ``results.csv`` (or ``out_csv``).
+    ``smiles`` columns plus optional ``protein_path``, ``ref_ligand``,
+    ``pocket_center_{x,y,z}``, and extra metadata columns) or a path to a batch CSV file.
+    Writes multi-pose ``.sdf`` files (``<name>.sdf`` or combined ``docked_poses.sdf``) and
+    ``results.csv`` (or ``out_csv``).
 
     :param protein_pdb: Shared receptor ``.pdb`` path (optional if every row specifies ``protein_path``).
     :param ligands: Duck-typed DataFrame (e.g. ``pandas.DataFrame``) or path to a batch ``.csv`` file.
@@ -841,7 +1118,13 @@ def dock_batch(
         ``"default"``), ``"vinardo"``, ``"ad4_scoring"``, ``"dkoes_scoring"``, or
         ``"dkoes_fast"``.
     :param rank_by: Optional pose ranking metric override (``"confidence"`` or ``"vina"``).
-    :param score_model: Optional pre-loaded ``DiffDockScoreModel``.
+    :param ref_ligand: Optional shared 3D reference ligand file override for pocket docking
+        (overridden per row when the CSV/DataFrame includes a ``ref_ligand`` column).
+    :param pocket_center: Optional shared explicit ``(x, y, z)`` pocket center override for
+        pocket docking (secondary fallback).
+    :param pocket_buffer: Optional pocket cropping buffer override in Ångströms.
+    :param include_hetatm: Optional override to retain non-water ``HETATM``/cofactor heavy atoms.
+    :param score_model: Optional pre-loaded score model.
     :param score_cfg: Optional pre-loaded score :class:`ModelConfig`.
     :param conf_model: Optional pre-loaded ``DiffDockConfidenceModel``.
     :param conf_cfg: Optional pre-loaded confidence :class:`ModelConfig`.
@@ -867,6 +1150,10 @@ def dock_batch(
         vina_score=vina_score,
         vina_sf=vina_sf,
         rank_by=rank_by,
+        ref_ligand=ref_ligand,
+        pocket_center=pocket_center,
+        pocket_buffer=pocket_buffer,
+        include_hetatm=include_hetatm,
     )
     entries, input_columns = _load_batch_inputs(
         ligands, default_protein_path=eff_protein
@@ -885,18 +1172,19 @@ def dock_batch(
         score_cfg=score_cfg,
         conf_model=conf_model,
         conf_cfg=conf_cfg,
+        skip_confidence=eff_cfg.skip_confidence,
     )
     return _read_batch_results(csv_out_path)
 
 
 class DiffDock:
     """
-    High-level DiffDock-MLX docking interface with pre-loaded weights and receptor caching.
+    High-level unified DiffDock-MLX docking interface for blind and pocket-targeted docking.
 
-    Loads score and confidence models once at initialization (auto-downloading from
+    Loads score and optional confidence models once at initialization (auto-downloading from
     ``Tlint101/DiffDock-MLX`` into ``./models`` or ``download_dir`` if missing) and shares
-    prepared receptor structures, ESM-2 embeddings, and receptor graphs across repeated
-    :meth:`dock` and :meth:`batch_dock` calls.
+    prepared receptor structures, full-chain ESM-2 embeddings, pocket crops, and receptor
+    graphs across repeated :meth:`dock` and :meth:`batch_dock` calls.
     """
 
     def __init__(
@@ -904,6 +1192,11 @@ class DiffDock:
         protein_pdb: Path | str | None = None,
         ligands: Any = None,
         *,
+        type: str = "blind",
+        ref_ligand: Path | str | None = None,
+        pocket_center: tuple[float, float, float] | None = None,
+        pocket_buffer: float = 10.0,
+        include_hetatm: bool = False,
         poses: int = 10,
         batch_size: int = 10,
         sdf_mode: str = "single",
@@ -915,7 +1208,7 @@ class DiffDock:
         pb_filter: str = "rank",
         seed: int | None = 42,
         inference_steps: int = 20,
-        actual_steps: int | None = 19,
+        actual_steps: int | None = None,
         ode: bool = False,
         download_dir: Path | str | None = None,
         model_dir: Path | str | None = None,
@@ -931,6 +1224,16 @@ class DiffDock:
         :param protein_pdb: Default receptor ``.pdb`` path reused by :meth:`dock` and :meth:`batch_dock`.
         :param ligands: Optional default ligand (SMILES/path for :meth:`dock`, or DataFrame/CSV path
             for :meth:`batch_dock`).
+        :param type: Docking workflow mode: ``"blind"`` (default, DiffDock-L whole-protein docking)
+            or ``"pocket"`` (rigid pocket-targeted DiffDock-Pocket / RLDiff docking).
+        :param ref_ligand: Default 3D reference ligand file (``.sdf``/``.mol2``/``.pdb``/``.pdbqt``)
+            defining the binding pocket in ``type="pocket"`` mode (primary pocket input).
+        :param pocket_center: Optional default explicit 3D pocket center ``(x, y, z)`` in raw PDB
+            Ångströms for ``type="pocket"`` mode (secondary fallback when ``ref_ligand`` is absent).
+        :param pocket_buffer: Spatial buffer in Ångströms added to pocket radius during pocket
+            receptor cropping (default ``10.0``).
+        :param include_hetatm: Retain non-water ``HETATM``/cofactor heavy atoms within 10 Å of
+            pocket C-alpha atoms during pocket cropping (default ``False``).
         :param poses: Default number of docked poses generated per molecule (default ``10``).
         :param batch_size: Default GPU pose batch size (default ``10``).
         :param sdf_mode: Default batch SDF layout: ``"single"`` or ``"multiple"``.
@@ -949,7 +1252,8 @@ class DiffDock:
             (discard invalid poses).
         :param seed: Default RNG seed for reproducible sampling (default ``42``).
         :param inference_steps: Total diffusion schedule steps (default ``20``).
-        :param actual_steps: Reverse diffusion steps executed (default ``19``; ``None`` uses ``inference_steps``).
+        :param actual_steps: Reverse diffusion steps executed (``None`` resolves to ``19`` for
+            ``type="blind"`` and ``20`` for ``type="pocket"``, capped to ``inference_steps``).
         :param ode: If ``True``, run probability-flow ODE sampling instead of reverse SDE.
         :param download_dir: Directory to reuse or download MLX & ESM-2 weights (default ``./models``).
         :param model_dir: Optional explicit local model bundle directory.
@@ -958,15 +1262,23 @@ class DiffDock:
         :param esm2_cache_dir: Optional directory for SHA-256 cached ESM-2 embeddings.
         :param skip_confidence: If ``True``, skip loading and running the confidence model.
         :param cfg: Optional base :class:`InferenceConfig` merged with explicit non-default options.
-        :raises ValueError: If inference hyperparameters or step counts are invalid.
+        :raises ValueError: If ``type``, pocket parameters, inference hyperparameters, or step
+            counts are invalid.
         """
-        from diffdock_mlx.nn.weights import (
-            load_score_and_confidence_models,
-            resolve_model_dirs,
-        )
+        from diffdock_mlx.nn.weights import load_score_and_confidence_models
+
+        docking_type = str(type).strip().lower()
+        if docking_type not in VALID_DOCKING_TYPES:
+            raise ValueError(
+                f"Unsupported type {type!r}; expected one of {VALID_DOCKING_TYPES}."
+            )
 
         if cfg is None:
             overrides: dict[str, Any] = {
+                "type": docking_type,
+                "pocket_buffer": pocket_buffer,
+                "include_hetatm": include_hetatm,
+                "skip_confidence": skip_confidence,
                 "poses": poses,
                 "batch_size": batch_size,
                 "sdf_mode": sdf_mode,
@@ -979,12 +1291,18 @@ class DiffDock:
                 "inference_steps": inference_steps,
                 "ode": ode,
             }
+            if ref_ligand is not None:
+                overrides["ref_ligand"] = str(ref_ligand)
+            if pocket_center is not None:
+                overrides["pocket_center"] = pocket_center
             if seed is not None:
                 overrides["seed"] = int(seed)
             if actual_steps is not None:
                 overrides["actual_steps"] = int(actual_steps)
-            else:
+            elif docking_type == "pocket":
                 overrides["actual_steps"] = int(inference_steps)
+            else:
+                overrides["actual_steps"] = min(19, int(inference_steps))
             if protein_pdb is not None:
                 overrides["protein_path"] = str(protein_pdb)
             if download_dir is not None:
@@ -1000,8 +1318,25 @@ class DiffDock:
             eff_cfg = load_inference_config(cli_overrides=overrides)
         else:
             patch: dict[str, Any] = {}
+            if docking_type != "blind":
+                patch["type"] = docking_type
             if protein_pdb is not None:
                 patch["protein_path"] = str(protein_pdb)
+            if ref_ligand is not None and pocket_center is None:
+                patch["ref_ligand"] = str(ref_ligand)
+                patch["pocket_center"] = None
+            elif pocket_center is not None and ref_ligand is None:
+                patch["pocket_center"] = _parse_pocket_center(pocket_center)
+                patch["ref_ligand"] = None
+            elif ref_ligand is not None and pocket_center is not None:
+                patch["ref_ligand"] = str(ref_ligand)
+                patch["pocket_center"] = _parse_pocket_center(pocket_center)
+            if pocket_buffer != 10.0:
+                patch["pocket_buffer"] = float(pocket_buffer)
+            if include_hetatm is not False:
+                patch["include_hetatm"] = bool(include_hetatm)
+            if skip_confidence is not False:
+                patch["skip_confidence"] = bool(skip_confidence)
             if download_dir is not None:
                 patch["download_dir"] = str(download_dir)
             if model_dir is not None:
@@ -1034,10 +1369,17 @@ class DiffDock:
                 patch["seed"] = seed
             if inference_steps != 20:
                 patch["inference_steps"] = int(inference_steps)
-            if actual_steps != 19:
-                patch["actual_steps"] = actual_steps
+            if actual_steps is not None:
+                patch["actual_steps"] = int(actual_steps)
             if ode is not False:
                 patch["ode"] = bool(ode)
+            if docking_type == "pocket" and cfg.type != "pocket":
+                from diffdock_mlx.config import load_bundled_default_inference_args
+
+                bundled_blind = load_bundled_default_inference_args()
+                for p_key, p_val in POCKET_DEFAULT_INFERENCE_ARGS.items():
+                    if p_key not in patch and getattr(cfg, p_key, None) == bundled_blind.get(p_key):
+                        patch[p_key] = p_val
             eff_cfg = replace(cfg, **patch)
             if eff_cfg.inference_steps <= 0:
                 raise ValueError(
@@ -1049,22 +1391,25 @@ class DiffDock:
                     f"[1, inference_steps={eff_cfg.inference_steps}]"
                 )
 
-        score_dir, conf_dir = resolve_model_dirs(
-            eff_cfg, require_confidence=not skip_confidence
-        )
+        eff_skip_conf = bool(skip_confidence or eff_cfg.skip_confidence)
+        if eff_skip_conf != eff_cfg.skip_confidence:
+            eff_cfg = replace(eff_cfg, skip_confidence=eff_skip_conf)
+
         score_model, score_cfg, conf_model, conf_cfg = load_score_and_confidence_models(
-            score_dir, None if skip_confidence else conf_dir
+            eff_cfg,
+            load_confidence=not eff_skip_conf,
         )
 
         self.cfg: InferenceConfig = eff_cfg
+        self.type: str = eff_cfg.type
         self.protein_pdb: Path | str | None = protein_pdb
         self.ligands: Any = ligands
-        self.skip_confidence: bool = bool(skip_confidence)
+        self.skip_confidence: bool = eff_skip_conf
         self.score_model: Any = score_model
         self.score_cfg: ModelConfig = score_cfg
         self.conf_model: Any | None = conf_model
         self.conf_cfg: ModelConfig | None = conf_cfg
-        self._receptor_cache: dict[tuple[Path, bool, bool], _PreparedReceptor] = {}
+        self._receptor_cache: dict[Any, Any] = {}
 
     def dock(
         self,
@@ -1079,9 +1424,13 @@ class DiffDock:
         vina_sf: str | None = None,
         rank_by: str | None = None,
         seed: int | None = None,
+        ref_ligand: Path | str | None = None,
+        pocket_center: tuple[float, float, float] | None = None,
+        pocket_buffer: float | None = None,
+        include_hetatm: bool | None = None,
     ) -> list[tuple[float, Path]]:
         """
-        Dock a single ligand using pre-loaded weights and the shared receptor cache.
+        Dock a single ligand using pre-loaded weights and the shared receptor/pocket cache.
 
         :param out_dir: Output directory where ``<complex_name>.sdf`` is written.
         :param ligand: SMILES string or ligand file path (defaults to ``self.ligands``).
@@ -1095,8 +1444,13 @@ class DiffDock:
             ``"dkoes_fast"``.
         :param rank_by: Optional pose ranking metric override (``"confidence"`` or ``"vina"``).
         :param seed: Optional RNG seed override.
+        :param ref_ligand: Optional per-call 3D reference ligand file override for pocket docking.
+        :param pocket_center: Optional per-call explicit ``(x, y, z)`` pocket center override.
+        :param pocket_buffer: Optional per-call pocket cropping buffer override in Ångströms.
+        :param include_hetatm: Optional per-call override to retain non-water ``HETATM`` atoms.
         :return: List of ``(confidence_score, sdf_path)`` tuples in final rank order.
-        :raises ValueError: If ``protein_pdb`` or ``ligand`` is missing or ``complex_name`` is unsafe.
+        :raises ValueError: If ``protein_pdb``, ``ligand``, or pocket specification is missing,
+            or ``complex_name`` is unsafe.
         :raises TypeError: If ``ligand`` is not a ``str`` or ``Path`` (e.g. a DataFrame).
         """
         from diffdock_mlx.io.sdf import validate_complex_name
@@ -1119,7 +1473,7 @@ class DiffDock:
         if not isinstance(eff_ligand, (str, Path)):
             raise TypeError(
                 "dd.dock() expects a SMILES string or ligand file path (str | Path), "
-                f"got {type(eff_ligand).__name__}. Use dd.batch_dock() for DataFrames."
+                f"got {eff_ligand.__class__.__name__}. Use dd.batch_dock() for DataFrames."
             )
 
         eff_cfg = _apply_runtime_overrides(
@@ -1132,6 +1486,10 @@ class DiffDock:
             vina_score=vina_score,
             vina_sf=vina_sf,
             rank_by=rank_by,
+            ref_ligand=ref_ligand,
+            pocket_center=pocket_center,
+            pocket_buffer=pocket_buffer,
+            include_hetatm=include_hetatm,
         )
         raw_name = (
             complex_name
@@ -1142,25 +1500,7 @@ class DiffDock:
         )
         safe_name = validate_complex_name(raw_name)
         target_sdf = Path(out_dir) / f"{safe_name}.sdf"
-
-        c_cfg = (
-            self.conf_cfg
-            if (not self.skip_confidence and self.conf_model is not None and self.conf_cfg is not None)
-            else None
-        )
-        need_all_atoms = bool(c_cfg.all_atoms) if c_cfg is not None else False
         prot_path = Path(eff_protein)
-        cache_key = (prot_path.resolve(), need_all_atoms, bool(eff_cfg.posebusters))
-        prepared_rec = self._receptor_cache.get(cache_key)
-        if prepared_rec is None:
-            prepared_rec = _prepare_receptor_context(
-                prot_path,
-                eff_cfg=eff_cfg,
-                score_model=self.score_model,
-                score_cfg=self.score_cfg,
-                conf_cfg=c_cfg,
-            )
-            self._receptor_cache[cache_key] = prepared_rec
 
         pose_results = _dock_complex_detailed(
             protein_pdb=prot_path,
@@ -1173,8 +1513,8 @@ class DiffDock:
             score_cfg=self.score_cfg,
             conf_model=self.conf_model,
             conf_cfg=self.conf_cfg,
-            skip_confidence=self.skip_confidence,
-            prepared_receptor=prepared_rec,
+            skip_confidence=bool(self.skip_confidence or self.conf_model is None),
+            receptor_cache=self._receptor_cache,
         )
         return [
             (r.confidence if r.confidence is not None else float("nan"), r.sdf_path)
@@ -1195,6 +1535,10 @@ class DiffDock:
         vina_sf: str | None = None,
         rank_by: str | None = None,
         seed: int | None = None,
+        ref_ligand: Path | str | None = None,
+        pocket_center: tuple[float, float, float] | None = None,
+        pocket_buffer: float | None = None,
+        include_hetatm: bool | None = None,
     ) -> Any:
         """
         Dock a batch of ligands from a DataFrame or CSV path, sharing cached models and receptors.
@@ -1212,6 +1556,11 @@ class DiffDock:
             ``"dkoes_fast"``.
         :param rank_by: Optional pose ranking metric override (``"confidence"`` or ``"vina"``).
         :param seed: Optional RNG seed override.
+        :param ref_ligand: Optional shared 3D reference ligand file override for pocket docking
+            (overridden per row when the CSV/DataFrame includes a ``ref_ligand`` column).
+        :param pocket_center: Optional shared explicit ``(x, y, z)`` pocket center override.
+        :param pocket_buffer: Optional per-call pocket cropping buffer override in Ångströms.
+        :param include_hetatm: Optional per-call override to retain non-water ``HETATM`` atoms.
         :return: ``pandas.DataFrame`` loaded from ``results.csv`` if ``pandas`` is installed,
             otherwise ``list[dict[str, str]]`` read via stdlib ``csv.DictReader``.
         :raises ValueError: If ``ligands`` is missing or input rows/configuration are invalid.
@@ -1241,6 +1590,10 @@ class DiffDock:
             vina_score=vina_score,
             vina_sf=vina_sf,
             rank_by=rank_by,
+            ref_ligand=ref_ligand,
+            pocket_center=pocket_center,
+            pocket_buffer=pocket_buffer,
+            include_hetatm=include_hetatm,
         )
         entries, input_columns = _load_batch_inputs(
             eff_ligands, default_protein_path=eff_protein
@@ -1259,7 +1612,7 @@ class DiffDock:
             score_cfg=self.score_cfg,
             conf_model=self.conf_model,
             conf_cfg=self.conf_cfg,
-            skip_confidence=self.skip_confidence,
+            skip_confidence=bool(self.skip_confidence or self.conf_model is None),
             receptor_cache=self._receptor_cache,
         )
         return _read_batch_results(csv_out_path)
@@ -1316,21 +1669,17 @@ def run_inference(cfg: InferenceConfig) -> dict[str, list[tuple[float, Path]]]:
     """
     Execute single-complex or batch-CSV docking from a resolved ``InferenceConfig``.
 
-    Loads score and confidence models once, caches prepared receptors per unique PDB path,
-    writes multi-pose ``.sdf`` outputs (``<name>.sdf`` in ``single`` mode or combined
-    ``docked_poses.sdf`` in ``multiple`` mode), and streams a ``results.csv`` summary for
-    CSV batches.
+    Loads score and optional confidence models once, caches prepared receptors/pockets per
+    unique PDB (and pocket specification), writes multi-pose ``.sdf`` outputs (``<name>.sdf``
+    in ``single`` mode or combined ``docked_poses.sdf`` in ``multiple`` mode), and streams a
+    ``results.csv`` summary for CSV batches.
 
     :param cfg: Resolved :class:`InferenceConfig` controlling inputs, diffusion, scoring, and I/O.
     :return: Dictionary mapping each molecule/complex name to ranked ``(confidence, sdf_path)`` tuples.
-    :raises ValueError: If required input paths/ligands are missing or ``protein_sequence`` is
-        supplied without ``protein_path``.
+    :raises ValueError: If required input paths/ligands/pocket parameters are missing or
+        ``protein_sequence`` is supplied without ``protein_path``.
     """
     from diffdock_mlx.io.sdf import load_batch_csv, validate_complex_name
-    from diffdock_mlx.nn.weights import (
-        load_score_and_confidence_models,
-        resolve_model_dirs,
-    )
 
     out_root = Path(cfg.out_dir)
 
@@ -1348,6 +1697,7 @@ def run_inference(cfg: InferenceConfig) -> dict[str, list[tuple[float, Path]]]:
             cfg,
             out_root=out_root,
             csv_out_path=csv_out_path,
+            skip_confidence=cfg.skip_confidence,
         )
 
     # Single-complex mode
@@ -1368,9 +1718,14 @@ def run_inference(cfg: InferenceConfig) -> dict[str, list[tuple[float, Path]]]:
         )
 
     complex_id = validate_complex_name(_default_single_complex_name(cfg))
-    score_dir, conf_dir = resolve_model_dirs(cfg)
+    if cfg.type == "pocket":
+        _validate_pocket_spec(cfg.ref_ligand, cfg.pocket_center, context=complex_id)
+
+    from diffdock_mlx.nn.weights import load_score_and_confidence_models
+
     score_model, score_cfg, conf_model, conf_cfg = load_score_and_confidence_models(
-        score_dir, conf_dir
+        cfg,
+        load_confidence=not cfg.skip_confidence,
     )
     target_sdf = (
         out_root / "docked_poses.sdf"
@@ -1388,19 +1743,18 @@ def run_inference(cfg: InferenceConfig) -> dict[str, list[tuple[float, Path]]]:
         score_cfg=score_cfg,
         conf_model=conf_model,
         conf_cfg=conf_cfg,
+        skip_confidence=bool(cfg.skip_confidence or conf_model is None),
     )
     ranked = [
         (r.confidence if r.confidence is not None else float("nan"), r.sdf_path)
         for r in pose_results
     ]
-    if ranked:
-        top_score, top_path = ranked[0]
+    if pose_results:
         logger.info(
-            "Docked %s: %d poses written (top confidence=%.2f -> %s)",
+            "Docked %s: %d poses written (%s)",
             complex_id,
-            len(ranked),
-            top_score,
-            top_path,
+            len(pose_results),
+            _format_top_pose_log_metric(pose_results),
         )
     return {complex_id: ranked}
 
@@ -1416,6 +1770,55 @@ def _parse_cli_bool(value: str) -> bool:
     )
 
 
+def _parse_cli_pocket_center(value: str) -> tuple[float, float, float]:
+    """Parse ``--pocket_center X,Y,Z`` into a validated finite ``(x, y, z)`` float tuple."""
+    raw = value.strip()
+    parts = [p.strip() for p in raw.split(",")]
+    if len(parts) != 3 or any(not p for p in parts):
+        raise argparse.ArgumentTypeError(
+            f"Invalid --pocket_center {value!r}; expected 3 comma-separated floats 'X,Y,Z'."
+        )
+    try:
+        coords = (float(parts[0]), float(parts[1]), float(parts[2]))
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"Invalid --pocket_center {value!r}; expected 3 comma-separated floats 'X,Y,Z'."
+        ) from exc
+    if not all(math.isfinite(c) for c in coords):
+        raise argparse.ArgumentTypeError(
+            f"--pocket_center coordinates must be finite numbers, got {coords!r}."
+        )
+    return coords
+
+
+class _DiffDockArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser subclass allowing negative X values in ``--pocket_center -X,Y,Z``."""
+
+    def parse_known_args(
+        self,
+        args: Sequence[str] | None = None,
+        namespace: argparse.Namespace | None = None,
+    ) -> tuple[argparse.Namespace, list[str]]:
+        raw = list(sys.argv[1:] if args is None else args)
+        normalized: list[str] = []
+        idx = 0
+        while idx < len(raw):
+            token = raw[idx]
+            if (
+                token == "--pocket_center"
+                and idx + 1 < len(raw)
+                and raw[idx + 1].startswith("-")
+                and not raw[idx + 1].startswith("--")
+                and "," in raw[idx + 1]
+            ):
+                normalized.append(f"--pocket_center={raw[idx + 1]}")
+                idx += 2
+                continue
+            normalized.append(token)
+            idx += 1
+        return super().parse_known_args(normalized, namespace)
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     """Build the ``diffdock-mlx`` CLI parser with ``None``-defaulted overrides.
 
@@ -1423,9 +1826,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     keys loaded from ``--config config.yaml`` (strict 3-tier precedence: bundled
     ``default_inference_args.yaml`` < ``--config`` YAML < explicit CLI flags).
     """
-    parser = argparse.ArgumentParser(
+    parser = _DiffDockArgumentParser(
         prog="diffdock-mlx",
-        description="Pure-MLX blind molecular docking (DiffDock-L v1.1.3) on Apple Silicon.",
+        description=(
+            "Pure-MLX blind (DiffDock-L v1.1.3) and pocket-targeted "
+            "(DiffDock-Pocket / RLDiff) molecular docking on Apple Silicon."
+        ),
     )
     parser.add_argument(
         "--config",
@@ -1433,8 +1839,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Path to YAML inference config (overrides bundled defaults; overridden by explicit CLI flags).",
     )
+    parser.add_argument(
+        "--type",
+        type=str,
+        choices=VALID_DOCKING_TYPES,
+        default=None,
+        help=(
+            "Docking workflow: 'blind' (default, DiffDock-L whole-protein docking) or "
+            "'pocket' (rigid pocket-targeted DiffDock-Pocket / RLDiff docking)."
+        ),
+    )
 
-    # Complex inputs & output
+    # Complex inputs, pocket specification & output
     parser.add_argument(
         "--protein_path",
         type=str,
@@ -1459,7 +1875,62 @@ def build_arg_parser() -> argparse.ArgumentParser:
         dest="ligand_csv",
         type=str,
         default=None,
-        help="Path to batch CSV (name,smiles plus optional extra columns and optional protein_path).",
+        help=(
+            "Path to batch CSV (name,smiles plus optional extra columns, protein_path, "
+            "ref_ligand, and pocket_center_{x,y,z})."
+        ),
+    )
+    parser.add_argument(
+        "--ref_ligand",
+        type=str,
+        default=None,
+        metavar="PATH",
+        help=(
+            "Path to 3D reference ligand file (.sdf/.mol2/.pdb/.pdbqt) defining the binding "
+            "pocket for --type pocket (primary pocket input; shared default for --ligand_csv)."
+        ),
+    )
+    parser.add_argument(
+        "--pocket_center",
+        type=_parse_cli_pocket_center,
+        default=None,
+        metavar="X,Y,Z",
+        help=(
+            "Explicit 3D binding-pocket center coordinates 'X,Y,Z' in raw PDB Ångströms "
+            "for --type pocket (secondary fallback when --ref_ligand is not provided)."
+        ),
+    )
+    parser.add_argument(
+        "--pocket_buffer",
+        type=float,
+        default=None,
+        metavar="FLOAT",
+        help=(
+            "Spatial buffer in Ångströms added to pocket radius when cropping receptor residues "
+            "in --type pocket mode (default: 10.0)."
+        ),
+    )
+    parser.add_argument(
+        "--include_hetatm",
+        type=_parse_cli_bool,
+        default=None,
+        metavar="{true,false}",
+        help=(
+            "Retain non-water HETATM/cofactor heavy atoms within 10 Å of pocket C-alpha atoms "
+            "in --type pocket mode (default: false)."
+        ),
+    )
+    parser.add_argument(
+        "--skip_confidence",
+        nargs="?",
+        const=True,
+        type=_parse_cli_bool,
+        default=None,
+        metavar="{true,false}",
+        help=(
+            "Skip confidence model loading and scoring (falls back to Vina/PoseBusters ranking). "
+            "Accepts bare --skip_confidence or --skip_confidence {true,false}."
+        ),
     )
     parser.add_argument(
         "--complex_name",
