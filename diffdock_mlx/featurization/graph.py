@@ -124,7 +124,6 @@ class CroppedReceptor:
     :ivar atom_to_res_index: Relabeled atom->residue map when ``all_atoms=True``; else ``None``.
     :ivar atom_edge_index: Relabeled ``atom-atom`` edges when ``all_atoms=True``; else ``None``.
     :ivar atom_rec_edge_index: Relabeled ``atom-rec`` edges when ``all_atoms=True``; else ``None``.
-    :ivar atoms_to_keep: Boolean mask over original heavy atoms when ``all_atoms=True``; else ``None``.
     """
 
     ca_coords: np.ndarray
@@ -137,7 +136,6 @@ class CroppedReceptor:
     atom_to_res_index: np.ndarray | None = None
     atom_edge_index: np.ndarray | None = None
     atom_rec_edge_index: np.ndarray | None = None
-    atoms_to_keep: np.ndarray | None = None
 
 
 @dataclass
@@ -161,7 +159,6 @@ class ScoreStepGraph:
     tor_bond_pos: np.ndarray
     tor_edge_index: np.ndarray
     cross_cutoff: float
-    crop_cutoff: float | None
 
 
 @dataclass
@@ -235,8 +232,6 @@ class AllAtomScoreStepGraph:
     :ivar tor_edge_index: Ligand atom neighbors around each rotatable bond midpoint
         ``[bond_idx, lig_atom_idx]``, shape ``(2, E_tor)``, ``int64``.
     :ivar cross_cutoff: Effective ``lr`` cross-edge cutoff radius in Ångströms.
-    :ivar crop_cutoff: Effective per-step dynamic ``crop_beyond`` cutoff in Ångströms,
-        or ``None`` when no per-step cropping is applied.
     """
 
     lig_pos: np.ndarray
@@ -257,7 +252,6 @@ class AllAtomScoreStepGraph:
     tor_bond_pos: np.ndarray
     tor_edge_index: np.ndarray
     cross_cutoff: float
-    crop_cutoff: float | None = None
 
 
 def select_edge_bucket(num_edges: int) -> int:
@@ -430,7 +424,6 @@ def pad_diffdock_edges(
     pos_sender: np.ndarray,
     *,
     edge_attr: np.ndarray | None = None,
-    negate_vec: bool = False,
     bucket_size: int | None = None,
     as_mlx: bool = True,
 ) -> PaddedEdges:
@@ -442,8 +435,7 @@ def pad_diffdock_edges(
     This bridge maps:
     - ``PaddedEdges.edge_src`` <- ``edge_index[1]`` (sender / gather source, padded ``0``)
     - ``PaddedEdges.edge_dst`` <- ``edge_index[0]`` (receiver / scatter target, padded ``n_dst``)
-    - ``PaddedEdges.edge_vec`` <- ``pos_sender[edge_index[1]] - pos_receiver[edge_index[0]]``
-      (negated when ``negate_vec=True``, e.g., for ``CGModel`` reversed ``rl`` edges).
+    - ``PaddedEdges.edge_vec`` <- ``pos_sender[edge_index[1]] - pos_receiver[edge_index[0]]``.
     """
     rec_pos = np.asarray(pos_receiver, dtype=np.float32)
     snd_pos = np.asarray(pos_sender, dtype=np.float32)
@@ -455,8 +447,6 @@ def pad_diffdock_edges(
     sender_idx = idx[1]
     if idx.shape[1] > 0:
         edge_vec = (snd_pos[sender_idx] - rec_pos[receiver_idx]).astype(np.float32)
-        if negate_vec:
-            edge_vec = -edge_vec
     else:
         edge_vec = np.zeros((0, 3), dtype=np.float32)
 
@@ -544,7 +534,6 @@ def radius_graph(
     loop: bool = False,
     max_num_neighbors: int = 32,
     flow: str = "source_to_target",
-    connect_isolated: bool = False,
 ) -> np.ndarray:
     """
     Eager CPU ``scipy.spatial.cKDTree`` radius graph matching ``torch_cluster.radius_graph``.
@@ -558,9 +547,6 @@ def radius_graph(
     :param max_num_neighbors: Maximum neighbors retained per query node (default ``32``).
     :param flow: ``'source_to_target'`` (default, returns ``[neighbor_j, query_i]``) or
         ``'target_to_source'`` (returns ``[query_i, neighbor_j]``).
-    :param connect_isolated: If ``True`` and a node has zero neighbors within ``r`` (with
-        ``N > 1``), connect it to its single closest other node (matching upstream
-        ``datasets/process_mols.py`` when ``knn_only_graph=False``).
     :return: ``edge_index`` of shape ``(2, E)``, ``int64``.
     :raises ValueError: If ``flow`` is not ``'source_to_target'`` or ``'target_to_source'``.
     """
@@ -591,11 +577,6 @@ def radius_graph(
             if cand.size > 0:
                 order = np.lexsort((cand, dists))[:max_num_neighbors]
                 cand = cand[order]
-
-        if cand.size == 0 and connect_isolated and n > 1:
-            dists_all = np.linalg.norm(coords - coords[i], axis=-1).astype(np.float32)
-            dists_all[i] = np.inf
-            cand = np.asarray([int(np.argmin(dists_all))], dtype=np.int64)
 
         if cand.size > 0:
             rows_list.append(np.full((cand.size,), i, dtype=np.int64))
@@ -923,7 +904,6 @@ def crop_beyond(
             atom_to_res_index=receptor.atom_to_res_index,
             atom_edge_index=receptor_graph.atom_edge_index,
             atom_rec_edge_index=receptor_graph.atom_rec_edge_index,
-            atoms_to_keep=np.ones((receptor.num_atoms,), dtype=bool),
         )
 
     kept_ca = rec_f32[residues_to_keep]
@@ -966,7 +946,6 @@ def crop_beyond(
         atom_to_res_index=new_atom_to_res,
         atom_edge_index=new_atom_edges,
         atom_rec_edge_index=new_atom_rec_edges,
-        atoms_to_keep=atoms_to_keep,
     )
 
 
@@ -1069,7 +1048,7 @@ def build_score_graph(
     pos_f32 = np.asarray(lig_pos, dtype=np.float32)
 
     if crop_beyond_cutoff is not None:
-        crop_cutoff: float | None = (
+        crop_cutoff = (
             float(tr_sigma) * float(cross_cutoff_weight) + float(crop_beyond_cutoff)
         )
         cropped = crop_beyond(
@@ -1081,7 +1060,6 @@ def build_score_graph(
         residues_to_keep = cropped.residues_to_keep
         all_residues_kept = cropped.all_residues_kept
     else:
-        crop_cutoff = None
         rec_pos = receptor.ca_coords
         rec_feats = receptor.residue_features
         rec_edges = receptor_graph.rec_edge_index
@@ -1130,7 +1108,6 @@ def build_score_graph(
         tor_bond_pos=tor_bond_pos,
         tor_edge_index=tor_edge_index,
         cross_cutoff=cross_cutoff,
-        crop_cutoff=crop_cutoff,
     )
 
 
@@ -1329,7 +1306,7 @@ def build_all_atom_score_graph(
     pos_f32 = np.asarray(lig_pos, dtype=np.float32)
 
     if crop_beyond_cutoff is not None:
-        crop_cutoff: float | None = (
+        crop_cutoff = (
             float(tr_sigma) * float(cross_cutoff_weight) + float(crop_beyond_cutoff)
         )
         cropped = crop_beyond(
@@ -1349,7 +1326,6 @@ def build_all_atom_score_graph(
         residues_to_keep = cropped.residues_to_keep
         all_residues_kept = cropped.all_residues_kept
     else:
-        crop_cutoff = None
         assert receptor.atom_coords is not None
         assert receptor.atom_features is not None
         rec_pos = receptor.ca_coords
@@ -1416,7 +1392,6 @@ def build_all_atom_score_graph(
         tor_bond_pos=tor_bond_pos,
         tor_edge_index=tor_edge_index,
         cross_cutoff=cross_cutoff,
-        crop_cutoff=crop_cutoff,
     )
 
 
