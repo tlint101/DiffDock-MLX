@@ -8,7 +8,6 @@ NetworkX dependencies and the mandatory ``v1.1.2`` hydrogen-stripping fix
 
 from __future__ import annotations
 
-import copy
 import logging
 from collections import deque
 from collections.abc import Sequence
@@ -82,9 +81,6 @@ LIG_FEATURE_DIMS: tuple[list[int], int] = (
     0,
 )
 
-_CHIRAL_OTHER_TAGS = frozenset(
-    {"CHI_SQUAREPLANAR", "CHI_TRIGONALBIPYRAMIDAL", "CHI_OCTAHEDRAL"}
-)
 _SUPPORTED_LIGAND_SUFFIXES = (".mol2", ".sdf", ".pdbqt", ".pdb")
 
 
@@ -276,12 +272,8 @@ def featurize_ligand_atoms(mol: Chem.Mol) -> np.ndarray:
 
     features = np.empty((num_atoms, 16), dtype=np.int64)
     for idx, atom in enumerate(mol.GetAtoms()):
-        chiral_tag = str(atom.GetChiralTag())
-        if chiral_tag in _CHIRAL_OTHER_TAGS:
-            chiral_tag = "CHI_OTHER"
-
         features[idx, 0] = safe_index(atomic_list, atom.GetAtomicNum())
-        features[idx, 1] = safe_index(chiral_list, chiral_tag)
+        features[idx, 1] = safe_index(chiral_list, str(atom.GetChiralTag()))
         features[idx, 2] = safe_index(degree_list, atom.GetTotalDegree())
         features[idx, 3] = safe_index(charge_list, atom.GetFormalCharge())
         implicit_valence = (
@@ -325,7 +317,7 @@ def build_ligand_covalent_graph(mol: Chem.Mol) -> tuple[np.ndarray, np.ndarray]:
         row.extend((start, end))
         col.extend((end, start))
         bt = bond.GetBondType()
-        b_idx = 0 if bt == BT.UNSPECIFIED else BOND_TYPE_TO_IDX.get(bt, 0)
+        b_idx = BOND_TYPE_TO_IDX.get(bt, 0)
         edge_types.extend((b_idx, b_idx))
 
     edge_index = np.asarray([row, col], dtype=np.int64)
@@ -461,10 +453,10 @@ def get_transformation_mask(
     return edge_mask, mask_rotate
 
 
-def _load_input_mol(ligand_description: str | Path) -> tuple[Chem.Mol, bool]:
-    """Parse SMILES or structure file, returning ``(mol, from_file)``."""
+def _load_input_mol(ligand_description: str | Path) -> Chem.Mol:
+    """Parse a SMILES string or structure file into a fresh RDKit ``Chem.Mol``."""
     if isinstance(ligand_description, Path):
-        return read_molecule(ligand_description, sanitize=True, remove_hs=False), True
+        return read_molecule(ligand_description, sanitize=True, remove_hs=False)
 
     desc = ligand_description.strip()
     if not desc:
@@ -473,16 +465,16 @@ def _load_input_mol(ligand_description: str | Path) -> tuple[Chem.Mol, bool]:
     # Prefer reading as file when path already exists on disk.
     candidate = Path(desc)
     if candidate.is_file():
-        return read_molecule(candidate, sanitize=True, remove_hs=False), True
+        return read_molecule(candidate, sanitize=True, remove_hs=False)
 
     # Try SMILES (matching upstream `utils/inference_utils.py:192`).
     mol = Chem.MolFromSmiles(desc)
     if mol is not None:
-        return mol, False
+        return mol
 
     # Otherwise attempt file reading to emit a helpful path/format error.
     if desc.lower().endswith(_SUPPORTED_LIGAND_SUFFIXES) or "/" in desc or "\\" in desc:
-        return read_molecule(candidate, sanitize=True, remove_hs=False), True
+        return read_molecule(candidate, sanitize=True, remove_hs=False)
 
     raise ValueError(f"RDKit could not parse ligand as SMILES or file path: {desc!r}")
 
@@ -520,8 +512,7 @@ def prepare_ligand_conformer(
         (default ``True``, matching ``utils/inference_utils.py:236-237``).
     :return: ``LigandData`` containing RDKit mol, features, coordinates, edges, and masks.
     """
-    mol, _from_file = _load_input_mol(ligand_description)
-    mol = copy.deepcopy(mol)
+    mol = _load_input_mol(ligand_description)
 
     if regenerate_conformer or mol.GetNumConformers() == 0:
         mol.RemoveAllConformers()
