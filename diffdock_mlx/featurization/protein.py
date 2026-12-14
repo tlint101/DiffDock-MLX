@@ -479,6 +479,31 @@ def _featurize_pdb_atom(atom: Any, resname: str) -> tuple[list[int], int]:
     return feat_row, atomic_num
 
 
+def _get_residue_segid(res: Any, ca_atom: Any | None = None) -> str:
+    """Return the stripped PDB segment identifier (columns 73–76) for a residue.
+
+    BioPython ``PDBParser`` stores ``segid`` on ``Residue`` (via ``res.segid`` /
+    ``res.get_segid()``); ``ca_atom`` is consulted only as a fallback for custom
+    objects that attach ``segid`` at the atom level.
+
+    :param res: Resolved BioPython ``Residue`` instance.
+    :param ca_atom: Optional resolved C-alpha ``Atom`` fallback.
+    :return: Stripped segment identifier string (empty if blank/absent).
+    """
+    raw_segid = (
+        res.get_segid() if hasattr(res, "get_segid") else getattr(res, "segid", "")
+    )
+    segid = str(raw_segid or "").strip()
+    if not segid and ca_atom is not None:
+        atom_segid = (
+            ca_atom.get_segid()
+            if hasattr(ca_atom, "get_segid")
+            else getattr(ca_atom, "segid", "")
+        )
+        segid = str(atom_segid or "").strip()
+    return segid
+
+
 def parse_receptor_pdb(
     pdb_path: str | Path,
     *,
@@ -508,7 +533,8 @@ def parse_receptor_pdb(
         ``'CD' -> 'C'``) for integration during :func:`crop_receptor_to_pocket`.
     :return: ``ReceptorData`` with origin-centered coordinates and file-ordered chains.
     :raises FileNotFoundError: If ``pdb_path`` does not exist.
-    :raises ValueError: If no models or valid protein residues are found in the PDB.
+    :raises ValueError: If no models or valid protein residues are found in the PDB,
+        or if any extracted coordinates contain non-finite values.
     """
     path = Path(pdb_path)
     if not path.is_file():
@@ -524,7 +550,7 @@ def parse_receptor_pdb(
     seq_chars: list[str] = []
     esm_chars_by_chain: list[list[str]] = []
     chain_names: list[str] = []
-    chain_key_to_idx: dict[str, int] = {}
+    current_chain_run_key: tuple[str, str] | None = None
     residue_chain_ids: list[int] = []
     residue_feat_rows: list[int] = []
     ca_coords_list: list[np.ndarray] = []
@@ -545,7 +571,29 @@ def parse_receptor_pdb(
 
     res_counter = 0
     for chain in model.get_chains():
-        for raw_res in chain.get_residues():
+        chain_residues = list(chain.get_residues())
+
+        # Collect distinct non-empty segids from standard polymer ATOM residues
+        # (not H_*) with valid CA atoms. If a chain has exactly one unique ATOM
+        # segid, HETATM modified amino acids (e.g. MSE) with a blank segid
+        # inherit it so the biological ESM-2 sequence stays unbroken.
+        atom_segids: set[str] = set()
+        for raw_res in chain_residues:
+            res = _resolve_residue(raw_res)
+            if res is None or str(res.id[0]).startswith("H_"):
+                continue
+            resname = res.get_resname().strip()
+            if resname not in _PRODY_AMINOACIDS_TO_ONE:
+                continue
+            ca_atom = _pick_atom(res, "CA")
+            if ca_atom is None:
+                continue
+            res_segid = _get_residue_segid(res, ca_atom)
+            if res_segid:
+                atom_segids.add(res_segid)
+        chain_default_segid = next(iter(atom_segids)) if len(atom_segids) == 1 else ""
+
+        for raw_res in chain_residues:
             res = _resolve_residue(raw_res)
             resname = res.get_resname().strip() if res is not None else ""
             ca_atom = (
@@ -562,7 +610,10 @@ def parse_receptor_pdb(
                         else raw_res
                     )
                     het_resname = het_res.get_resname().strip()
-                    if het_resname.upper() not in _WATER_RESNAMES:
+                    if (
+                        str(het_res.id[0]).startswith("H_")
+                        and het_resname.upper() not in _WATER_RESNAMES
+                    ):
                         for raw_atom in het_res:
                             atom_obj = _resolve_atom(raw_atom)
                             if atom_obj is None:
@@ -585,14 +636,17 @@ def parse_receptor_pdb(
             aa1 = _PRODY_AMINOACIDS_TO_ONE[resname]
             seq_chars.append(aa1)
 
-            segid = str(getattr(res, "segid", "")).strip()
+            segid = _get_residue_segid(res, ca_atom)
+            if not segid and chain_default_segid and str(res.id[0]).startswith("H_"):
+                segid = chain_default_segid
             chain_key = f"{segid}{chain.id}"
-            if chain_key not in chain_key_to_idx:
-                chain_key_to_idx[chain_key] = len(chain_names)
+            run_key = (str(chain.id), segid)
+            if run_key != current_chain_run_key:
+                current_chain_run_key = run_key
                 chain_names.append(chain_key)
                 esm_chars_by_chain.append([])
 
-            c_idx = chain_key_to_idx[chain_key]
+            c_idx = len(chain_names) - 1
             residue_chain_ids.append(c_idx)
 
             # Match upstream `datasets/parse_chi.py:get_onehot_sequence` -> unknown -> 'G' (7).
@@ -700,6 +754,10 @@ def parse_receptor_pdb(
         if atom_coords_chunks:
             raw_atom_coords = np.concatenate(atom_coords_chunks, axis=0).astype(np.float32)
             atom_coords = (raw_atom_coords - original_center).astype(np.float32)
+            if not np.all(np.isfinite(atom_coords)):
+                raise ValueError(
+                    f"Non-finite receptor atom coordinates found in {path}"
+                )
             atom_features = np.concatenate(atom_feats_chunks, axis=0).astype(np.int64)
             atom_to_res_index = np.concatenate(atom_to_res_chunks, axis=0).astype(np.int64)
         else:
@@ -712,6 +770,10 @@ def parse_receptor_pdb(
                 np.float32
             )
             pocket_atom_coords = (raw_pocket_atoms - original_center).astype(np.float32)
+            if not np.all(np.isfinite(pocket_atom_coords)):
+                raise ValueError(
+                    f"Non-finite receptor atom coordinates found in {path}"
+                )
             pocket_atom_to_res_index = np.concatenate(
                 pocket_atom_to_res_chunks, axis=0
             ).astype(np.int64)
@@ -724,6 +786,10 @@ def parse_receptor_pdb(
                 np.float32
             )
             pdb_atom_coords = (raw_pdb_atoms - original_center).astype(np.float32)
+            if not np.all(np.isfinite(pdb_atom_coords)):
+                raise ValueError(
+                    f"Non-finite receptor atom coordinates found in {path}"
+                )
             pdb_atom_features = np.concatenate(pdb_atom_feats_chunks, axis=0).astype(
                 np.int64
             )

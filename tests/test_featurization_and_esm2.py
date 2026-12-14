@@ -217,6 +217,144 @@ def test_ligand_receptor_and_graphs_6moa_and_rigid():
     assert int(cropped.rec_edge_index.max()) < cropped.ca_coords.shape[0]
 
 
+def test_parse_receptor_pdb_hetatm_mse_inherits_chain_segid(tmp_path: Path):
+    """HETATM MSE with blank segid inherits chain's unique ATOM segid so ESM-2 stays unbroken."""
+    pdb_path = tmp_path / "mse_segid.pdb"
+    pdb_path.write_text(
+        (
+            "ATOM      1  CA  ALA A   1       1.000   0.000   0.000  1.00 20.00      PROA C  \n"
+            "HETATM    2  CA  MSE A   2       4.000   0.000   0.000  1.00 20.00           C  \n"
+            "ATOM      3  CA  VAL A   3       7.000   0.000   0.000  1.00 20.00      PROA C  \n"
+            "ATOM      4  CA  LEU A   4      10.000   0.000   0.000  1.00 20.00      PROA C  \n"
+            "END\n"
+        ),
+        encoding="utf-8",
+    )
+
+    rec = parse_receptor_pdb(pdb_path, all_atoms=False, center=False)
+    assert rec.sequence == "AMVL"
+    assert rec.chain_names == ["PROAA"]
+    assert rec.chain_sequences == ["AMVL"]
+    assert "".join(rec.chain_sequences) == rec.sequence
+    np.testing.assert_array_equal(rec.chain_ids, np.array([0, 0, 0, 0], dtype=np.int64))
+    assert np.all(np.diff(rec.chain_ids) >= 0)
+    np.testing.assert_allclose(rec.ca_coords[:, 0], [1.0, 4.0, 7.0, 10.0], atol=1e-5)
+
+
+def test_parse_receptor_pdb_interleaved_segids_stay_monotonic(tmp_path: Path):
+    """Interleaved distinct segids open contiguous runs so chain_ids stay monotonic vs ca_coords."""
+    pdb_path = tmp_path / "interleaved_segid.pdb"
+    pdb_path.write_text(
+        (
+            "ATOM      1  CA  ALA A   1       1.000   0.000   0.000  1.00 20.00      SEG1 C  \n"
+            "ATOM      2  CA  VAL A   2       5.000   0.000   0.000  1.00 20.00      SEG2 C  \n"
+            "ATOM      3  CA  LEU A   3       9.000   0.000   0.000  1.00 20.00      SEG1 C  \n"
+            "END\n"
+        ),
+        encoding="utf-8",
+    )
+
+    rec = parse_receptor_pdb(pdb_path, all_atoms=False, center=False)
+    assert rec.sequence == "AVL"
+    assert rec.chain_names == ["SEG1A", "SEG2A", "SEG1A"]
+    assert rec.chain_sequences == ["A", "V", "L"]
+    assert "".join(rec.chain_sequences) == rec.sequence
+    np.testing.assert_array_equal(rec.chain_ids, np.array([0, 1, 2], dtype=np.int64))
+    assert np.all(np.diff(rec.chain_ids) >= 0)
+    np.testing.assert_allclose(rec.ca_coords[:, 0], [1.0, 5.0, 9.0], atol=1e-5)
+
+
+def test_parse_receptor_pdb_include_hetatm_excludes_atom_records(tmp_path: Path):
+    """include_hetatm keeps true non-water HETATM records and skips CA-less ATOM and DNA ATOMs."""
+    pdb_path = tmp_path / "mixed_hetatm_dna.pdb"
+    pdb_path.write_text(
+        (
+            "ATOM      1  N   ALA A   1       0.000   0.000   0.000  1.00 20.00           N  \n"
+            "ATOM      2  CA  ALA A   1       1.450   0.000   0.000  1.00 20.00           C  \n"
+            "ATOM      3  C   ALA A   1       2.000   1.400   0.000  1.00 20.00           C  \n"
+            "ATOM      4  O   ALA A   1       1.300   2.400   0.000  1.00 20.00           O  \n"
+            "ATOM      5  CB  ALA A   1       2.000  -0.750   1.200  1.00 20.00           C  \n"
+            # CA-less standard polymer ATOM residue (must NOT be misclassified as HETATM)
+            "ATOM      6  N   GLY A   2       3.300   1.500   0.000  1.00 20.00           N  \n"
+            "ATOM      7  C   GLY A   2       5.000   2.000   0.000  1.00 20.00           C  \n"
+            "ATOM      8  O   GLY A   2       5.500   3.100   0.000  1.00 20.00           O  \n"
+            # Standard DNA ATOM residue (must NOT be misclassified as HETATM)
+            "ATOM      9  P    DA B   1       8.000   0.000   0.000  1.00 20.00           P  \n"
+            "ATOM     10  O5'  DA B   1       9.200   0.800   0.000  1.00 20.00           O  \n"
+            # Water HETATM (filtered by both hetflag 'W' and _WATER_RESNAMES)
+            "HETATM   11  O   HOH A 201      15.000   0.000   0.000  1.00 20.00           O  \n"
+            # Real metal HETATM (must be the ONLY atom collected in hetatm_coords)
+            "HETATM   12 ZN    ZN A 101      12.000   3.000   4.000  1.00 20.00          ZN  \n"
+            "END\n"
+        ),
+        encoding="utf-8",
+    )
+
+    rec = parse_receptor_pdb(pdb_path, all_atoms=True, center=False, include_hetatm=True)
+    assert rec.num_residues == 1
+    assert rec.sequence == "A"
+    assert rec.hetatm_coords is not None
+    assert rec.hetatm_coords.shape == (1, 3)
+    np.testing.assert_allclose(rec.hetatm_coords[0], [12.0, 3.0, 4.0], atol=1e-5)
+    assert rec.hetatm_features is not None
+    assert rec.hetatm_features.shape == (1, 4)
+    # Zinc (atomic number 30) -> 0-based index 29 in possible_atomic_num_list (1..118)
+    assert int(rec.hetatm_features[0, 1]) == 29
+
+
+def test_parse_receptor_pdb_nonfinite_sidechain_atom_raises(tmp_path: Path):
+    """Non-finite non-CA polymer atom coordinates raise ValueError under all_atoms=True."""
+    # 1. NaN on canonical sidechain heavy atom (CB) -> fails atom_coords validation
+    pdb_cb_nan = tmp_path / "nan_cb.pdb"
+    pdb_cb_nan.write_text(
+        (
+            "ATOM      1  N   ALA A   1       0.000   0.000   0.000  1.00 20.00           N  \n"
+            "ATOM      2  CA  ALA A   1       1.450   0.000   0.000  1.00 20.00           C  \n"
+            "ATOM      3  C   ALA A   1       2.000   1.400   0.000  1.00 20.00           C  \n"
+            "ATOM      4  O   ALA A   1       1.300   2.400   0.000  1.00 20.00           O  \n"
+            "ATOM      5  CB  ALA A   1         nan  -0.750   1.200  1.00 20.00           C  \n"
+            "END\n"
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Non-finite receptor atom coordinates"):
+        parse_receptor_pdb(pdb_cb_nan, all_atoms=True)
+
+    # 2. Inf on terminal OXT (not in ATOM_ORDER) -> fails pdb_atom_coords/pocket_atom_coords
+    pdb_oxt_inf = tmp_path / "inf_oxt.pdb"
+    pdb_oxt_inf.write_text(
+        (
+            "ATOM      1  N   ALA A   1       0.000   0.000   0.000  1.00 20.00           N  \n"
+            "ATOM      2  CA  ALA A   1       1.450   0.000   0.000  1.00 20.00           C  \n"
+            "ATOM      3  C   ALA A   1       2.000   1.400   0.000  1.00 20.00           C  \n"
+            "ATOM      4  O   ALA A   1       1.300   2.400   0.000  1.00 20.00           O  \n"
+            "ATOM      5  CB  ALA A   1       2.000  -0.750   1.200  1.00 20.00           C  \n"
+            "ATOM      6  OXT ALA A   1         inf   1.500   0.000  1.00 20.00           O  \n"
+            "END\n"
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Non-finite receptor atom coordinates"):
+        parse_receptor_pdb(pdb_oxt_inf, all_atoms=True)
+
+    # 3. NaN on hydrogen HA (only in pocket_atom_coords) -> fails pocket_atom_coords validation
+    pdb_h_nan = tmp_path / "nan_ha.pdb"
+    pdb_h_nan.write_text(
+        (
+            "ATOM      1  N   ALA A   1       0.000   0.000   0.000  1.00 20.00           N  \n"
+            "ATOM      2  CA  ALA A   1       1.450   0.000   0.000  1.00 20.00           C  \n"
+            "ATOM      3  C   ALA A   1       2.000   1.400   0.000  1.00 20.00           C  \n"
+            "ATOM      4  O   ALA A   1       1.300   2.400   0.000  1.00 20.00           O  \n"
+            "ATOM      5  CB  ALA A   1       2.000  -0.750   1.200  1.00 20.00           C  \n"
+            "ATOM      6  HA  ALA A   1         nan   0.500   0.000  1.00 20.00           H  \n"
+            "END\n"
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Non-finite receptor atom coordinates"):
+        parse_receptor_pdb(pdb_h_nan, all_atoms=True)
+
+
 # ---------------------------------------------------------------------------
 # 3. Native MLX ESM-2 Embeddings, Caching, Offline local_dir & L=1200 RoPE
 # ---------------------------------------------------------------------------
