@@ -203,13 +203,11 @@ def _download_hf_snapshot(
     *,
     local_dir: Path | None = None,
     docking_type: str = "blind",
-    allow_patterns: list[str] | None = None,
-    ignore_patterns: list[str] | None = None,
 ) -> Path:
     """
     Download scoped model weight artifacts from Hugging Face Hub into ``local_dir``.
 
-    Scoping rules when ``allow_patterns`` is omitted:
+    Scoping rules:
       - ``docking_type == "blind"``: downloads only blind root artifacts
         (``score_model/*``, ``confidence_model/*``, ``*.yml``, ``*.yaml``, ``*.json``)
         with ``ignore_patterns=["pocket/**"]`` so pocket checkpoints are never fetched.
@@ -222,8 +220,6 @@ def _download_hf_snapshot(
     :param revision: Branch, tag, or commit SHA to download.
     :param local_dir: Local destination directory (defaults to :data:`DEFAULT_DOWNLOAD_DIR`).
     :param docking_type: Normalized docking mode (``"blind"`` or ``"pocket"``).
-    :param allow_patterns: Optional explicit ``snapshot_download`` ``allow_patterns`` override.
-    :param ignore_patterns: Optional explicit ``snapshot_download`` ``ignore_patterns`` override.
     :return: Local snapshot root :class:`Path`.
     :raises ValueError: If ``repo_id`` is empty or ``docking_type`` is invalid.
     """
@@ -239,22 +235,16 @@ def _download_hf_snapshot(
             f"Unsupported docking type {docking_type!r}; expected 'blind' or 'pocket'."
         )
 
-    if allow_patterns is not None:
-        eff_allow = list(allow_patterns)
-        eff_ignore = list(ignore_patterns) if ignore_patterns is not None else None
-    elif mode == "pocket":
-        if repo_clean == DEFAULT_HF_REPO_ID:
-            eff_allow = list(_HF_POCKET_ALLOW_PATTERNS)
-        else:
-            eff_allow = list(_HF_ALLOW_PATTERNS)
-        eff_ignore = list(ignore_patterns) if ignore_patterns is not None else None
+    if mode == "pocket":
+        eff_allow = (
+            list(_HF_POCKET_ALLOW_PATTERNS)
+            if repo_clean == DEFAULT_HF_REPO_ID
+            else list(_HF_ALLOW_PATTERNS)
+        )
+        eff_ignore: list[str] | None = None
     else:
         eff_allow = list(_HF_BLIND_ALLOW_PATTERNS)
-        eff_ignore = (
-            list(_HF_BLIND_IGNORE_PATTERNS)
-            if ignore_patterns is None
-            else list(ignore_patterns)
-        )
+        eff_ignore = list(_HF_BLIND_IGNORE_PATTERNS)
 
     from huggingface_hub import snapshot_download
 
