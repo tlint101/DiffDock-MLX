@@ -489,6 +489,42 @@ def _get_or_prepare_receptor_context(
     return prepared
 
 
+def _ensure_models(
+    cfg: InferenceConfig,
+    score_model: Any | None = None,
+    score_cfg: ModelConfig | None = None,
+    conf_model: Any | None = None,
+    conf_cfg: ModelConfig | None = None,
+    *,
+    skip_confidence: bool = False,
+) -> tuple[Any, ModelConfig, Any | None, ModelConfig | None]:
+    """Load only missing score/confidence models without reloading pre-loaded weights."""
+    eff_skip_conf = bool(skip_confidence or cfg.skip_confidence)
+    need_score = score_model is None or score_cfg is None
+    need_conf = not eff_skip_conf and (conf_model is None or conf_cfg is None)
+    if not need_score and not need_conf:
+        return score_model, score_cfg, conf_model, conf_cfg
+    from diffdock_mlx.nn import weights as weights_mod
+
+    if need_score:
+        ls, lsc, lc, lcc = weights_mod.load_score_and_confidence_models(
+            cfg, load_confidence=need_conf
+        )
+        score_model = ls if score_model is None else score_model
+        score_cfg = lsc if score_cfg is None else score_cfg
+    else:
+        _, conf_dir = weights_mod.resolve_model_dirs(cfg, require_confidence=True)
+        if conf_dir is None:
+            return score_model, score_cfg, None, None
+        from diffdock_mlx.nn.confidence_model import DiffDockConfidenceModel
+
+        lc, lcc = weights_mod.load_single_model(conf_dir, DiffDockConfidenceModel)
+    if need_conf:
+        conf_model = lc if conf_model is None else conf_model
+        conf_cfg = lcc if conf_cfg is None else conf_cfg
+    return score_model, score_cfg, conf_model, conf_cfg
+
+
 def _dock_complex_detailed(
     protein_pdb: Path | str,
     ligand_input: str | Path,
@@ -547,27 +583,11 @@ def _dock_complex_detailed(
         prepare_confidence_inputs_batch,
         prepare_confidence_inputs_from_graph,
     )
-    from diffdock_mlx.nn.weights import load_score_and_confidence_models
 
-    # 1. Resolve & load score + optional confidence models if not pre-loaded by caller
-    if score_model is None or score_cfg is None or (
-        not eff_skip_conf and (conf_model is None or conf_cfg is None)
-    ):
-        loaded_score, loaded_score_cfg, loaded_conf, loaded_conf_cfg = (
-            load_score_and_confidence_models(
-                eff_cfg,
-                load_confidence=not eff_skip_conf,
-            )
-        )
-        if score_model is None:
-            score_model = loaded_score
-        if score_cfg is None:
-            score_cfg = loaded_score_cfg
-        if not eff_skip_conf:
-            if conf_model is None:
-                conf_model = loaded_conf
-            if conf_cfg is None:
-                conf_cfg = loaded_conf_cfg
+    # 1. Resolve & load missing score/confidence models if not pre-loaded by caller
+    score_model, score_cfg, conf_model, conf_cfg = _ensure_models(
+        eff_cfg, score_model, score_cfg, conf_model, conf_cfg, skip_confidence=eff_skip_conf
+    )
 
     s_cfg = score_cfg
     c_cfg = (
@@ -948,26 +968,9 @@ def _run_batch_entries(
         if not entries:
             return all_results
 
-        if score_model is None or score_cfg is None or (
-            not eff_skip_conf and (conf_model is None or conf_cfg is None)
-        ):
-            from diffdock_mlx.nn.weights import load_score_and_confidence_models
-
-            loaded_score, loaded_score_cfg, loaded_conf, loaded_conf_cfg = (
-                load_score_and_confidence_models(
-                    cfg,
-                    load_confidence=not eff_skip_conf,
-                )
-            )
-            if score_model is None:
-                score_model = loaded_score
-            if score_cfg is None:
-                score_cfg = loaded_score_cfg
-            if not eff_skip_conf:
-                if conf_model is None:
-                    conf_model = loaded_conf
-                if conf_cfg is None:
-                    conf_cfg = loaded_conf_cfg
+        score_model, score_cfg, conf_model, conf_cfg = _ensure_models(
+            cfg, score_model, score_cfg, conf_model, conf_cfg, skip_confidence=eff_skip_conf
+        )
 
         row_skip_conf = bool(eff_skip_conf or conf_model is None or conf_cfg is None)
         active_cache: dict[Any, Any] = receptor_cache if receptor_cache is not None else {}
@@ -1247,8 +1250,6 @@ class DiffDock:
         :raises ValueError: If ``type``, pocket parameters, inference hyperparameters, or step
             counts are invalid.
         """
-        from diffdock_mlx.nn.weights import load_score_and_confidence_models
-
         overrides: dict[str, Any] = {
             k: v
             for k, v in {
@@ -1286,10 +1287,7 @@ class DiffDock:
 
         eff_cfg = merge_inference_config(cfg, overrides)
 
-        score_model, score_cfg, conf_model, conf_cfg = load_score_and_confidence_models(
-            eff_cfg,
-            load_confidence=not eff_cfg.skip_confidence,
-        )
+        score_model, score_cfg, conf_model, conf_cfg = _ensure_models(eff_cfg)
 
         self.cfg: InferenceConfig = eff_cfg
         self.type: str = eff_cfg.type
@@ -1612,12 +1610,7 @@ def run_inference(cfg: InferenceConfig) -> dict[str, list[tuple[float, Path]]]:
     if cfg.type == "pocket":
         _validate_pocket_spec(cfg.ref_ligand, cfg.pocket_center, context=complex_id)
 
-    from diffdock_mlx.nn.weights import load_score_and_confidence_models
-
-    score_model, score_cfg, conf_model, conf_cfg = load_score_and_confidence_models(
-        cfg,
-        load_confidence=not cfg.skip_confidence,
-    )
+    score_model, score_cfg, conf_model, conf_cfg = _ensure_models(cfg)
     target_sdf = (
         out_root / "docked_poses.sdf"
         if cfg.sdf_mode == "multiple"
