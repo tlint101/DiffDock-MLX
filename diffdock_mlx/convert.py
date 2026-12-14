@@ -16,7 +16,7 @@ import json
 import os
 import re
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from enum import Enum
 from pathlib import Path
 from typing import Any
@@ -237,8 +237,6 @@ def extract_state_dict(raw_ckpt: Any, *, use_ema: bool = True) -> dict[str, Any]
 
 def remap_state_dict(
     pt_state: Mapping[str, Any],
-    key_map_fn: Callable[[str], str | None] = pt_key_to_mlx_key,
-    tp_perm_map: Mapping[str, np.ndarray] | None = None,
     *,
     strip_sidechain: bool = False,
 ) -> dict[str, np.ndarray]:
@@ -246,8 +244,6 @@ def remap_state_dict(
     Convert PyTorch tensors into contiguous FP32 NumPy arrays keyed for MLX.
 
     :param pt_state: PyTorch ``state_dict`` mapping parameter names to tensors.
-    :param key_map_fn: Callable mapping PyTorch keys to MLX keys (or ``None`` to strip).
-    :param tp_perm_map: Optional tensor-product weight index permutation per MLX key.
     :param strip_sidechain: When ``True``, strip unused flexible-sidechain tensors
         (:func:`is_unused_sidechain_key`) for rigid all-atom pocket score models.
     :return: Dictionary mapping MLX parameter keys to contiguous FP32 NumPy arrays.
@@ -258,17 +254,13 @@ def remap_state_dict(
             continue
         if strip_sidechain and is_unused_sidechain_key(pt_key):
             continue
-        mlx_key = key_map_fn(pt_key)
+        mlx_key = pt_key_to_mlx_key(pt_key)
         if mlx_key is None:
             continue
 
-        arr = np.ascontiguousarray(tensor.detach().cpu().float().numpy(), dtype=np.float32)
-
-        if tp_perm_map and mlx_key in tp_perm_map:
-            perm = tp_perm_map[mlx_key]
-            arr = np.ascontiguousarray(arr[perm], dtype=np.float32)
-
-        out[mlx_key] = arr
+        out[mlx_key] = np.ascontiguousarray(
+            tensor.detach().cpu().float().numpy(), dtype=np.float32
+        )
     return out
 
 
@@ -445,9 +437,6 @@ def convert_single_checkpoint(
     out_dir: str | Path,
     *,
     role: str = "auto",
-    model_cls: type[Any] | None = None,
-    key_map_fn: Callable[[str], str | None] = pt_key_to_mlx_key,
-    tp_perm_map: Mapping[str, np.ndarray] | None = None,
     use_ema: bool = True,
     allow_unsafe_pickle: bool = False,
     verify_mlx: bool = True,
@@ -459,9 +448,6 @@ def convert_single_checkpoint(
     :param params_yml: Path to companion ``model_parameters.yml`` file.
     :param out_dir: Destination directory for ``model.safetensors``, YAML, and ``manifest.json``.
     :param role: Model role (``"auto"``, ``"score"``, or ``"confidence"``).
-    :param model_cls: Optional explicit MLX model class for verification.
-    :param key_map_fn: Key remapping function from PyTorch keys to MLX keys.
-    :param tp_perm_map: Optional tensor-product weight permutation map per MLX key.
     :param use_ema: Apply ``ema_weights`` when converting wrapped training checkpoints.
     :param allow_unsafe_pickle: Allow ``weights_only=False`` and ``yaml.full_load`` for legacy files.
     :param verify_mlx: If ``True``, instantiate and strict-load the converted weights in MLX.
@@ -492,9 +478,7 @@ def convert_single_checkpoint(
     _validate_supported_config(params, resolved_role)
 
     is_all_atoms = _is_all_atoms_config(params)
-    if model_cls is not None:
-        model_class_name = model_cls.__name__
-    elif resolved_role == "score":
+    if resolved_role == "score":
         model_class_name = (
             "DiffDockAllAtomScoreModel" if is_all_atoms else "DiffDockScoreModel"
         )
@@ -502,12 +486,7 @@ def convert_single_checkpoint(
         model_class_name = "DiffDockConfidenceModel"
 
     strip_sidechain = resolved_role == "score" and is_all_atoms
-    mlx_arrays = remap_state_dict(
-        pt_state,
-        key_map_fn=key_map_fn,
-        tp_perm_map=tp_perm_map,
-        strip_sidechain=strip_sidechain,
-    )
+    mlx_arrays = remap_state_dict(pt_state, strip_sidechain=strip_sidechain)
 
     dst_dir.mkdir(parents=True, exist_ok=True)
     st_path = dst_dir / "model.safetensors"
@@ -519,22 +498,22 @@ def convert_single_checkpoint(
     if verify_mlx:
         import mlx.core as mx
 
-        if model_cls is None:
-            if resolved_role == "score":
-                if is_all_atoms:
-                    from diffdock_mlx.nn.pocket_score_model import DiffDockAllAtomScoreModel
+        mlx_model_cls: type[Any]
+        if resolved_role == "score":
+            if is_all_atoms:
+                from diffdock_mlx.nn.pocket_score_model import DiffDockAllAtomScoreModel
 
-                    model_cls = DiffDockAllAtomScoreModel
-                else:
-                    from diffdock_mlx.nn.score_model import DiffDockScoreModel
-
-                    model_cls = DiffDockScoreModel
+                mlx_model_cls = DiffDockAllAtomScoreModel
             else:
-                from diffdock_mlx.nn.confidence_model import DiffDockConfidenceModel
+                from diffdock_mlx.nn.score_model import DiffDockScoreModel
 
-                model_cls = DiffDockConfidenceModel
+                mlx_model_cls = DiffDockScoreModel
+        else:
+            from diffdock_mlx.nn.confidence_model import DiffDockConfidenceModel
 
-        model = model_cls.from_config(verified_params)
+            mlx_model_cls = DiffDockConfidenceModel
+
+        model = mlx_model_cls.from_config(verified_params)
         loaded = mx.load(str(st_path))
         if not isinstance(loaded, dict):
             raise TypeError(
