@@ -14,7 +14,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from diffdock_mlx.config import (
-    POCKET_DEFAULT_INFERENCE_ARGS,
     VALID_DOCKING_TYPES,
     VALID_PB_FILTERS,
     VALID_PB_MODES,
@@ -23,6 +22,7 @@ from diffdock_mlx.config import (
     ModelConfig,
     _parse_pocket_center,
     load_inference_config,
+    merge_inference_config,
 )
 
 if TYPE_CHECKING:
@@ -32,6 +32,7 @@ logger = logging.getLogger(__name__)
 
 _LIGAND_FILE_SUFFIXES: frozenset[str] = frozenset({".sdf", ".mol2", ".pdb", ".pdbqt"})
 _REDOCK_PB_MODES: frozenset[str] = frozenset({"redock", "redock_fast"})
+_UNSET: Any = object()
 
 
 def _resolve_redock_ligand_file(ligand_input: str | Path) -> Path:
@@ -867,44 +868,24 @@ def _apply_runtime_overrides(
     pocket_buffer: float | None = None,
     include_hetatm: bool | None = None,
 ) -> InferenceConfig:
-    overrides: dict[str, Any] = {"out_dir": str(out_dir)}
-    if protein_pdb is not None:
-        overrides["protein_path"] = str(protein_pdb)
-    if poses is not None:
-        overrides["poses"] = int(poses)
-    if batch_size is not None:
-        overrides["batch_size"] = int(batch_size)
-    if sdf_mode is not None:
-        overrides["sdf_mode"] = sdf_mode
-    if out_csv is not None:
-        overrides["out_csv"] = str(out_csv)
-    if seed is not None:
-        overrides["seed"] = int(seed)
-    if vina_score is not None:
-        overrides["vina_score"] = bool(vina_score)
-    if vina_sf is not None:
-        overrides["vina_sf"] = vina_sf
-    if rank_by is not None:
-        overrides["rank_by"] = rank_by
-        if str(rank_by).strip().lower() == "vina" and vina_score is None:
-            overrides["vina_score"] = True
-    if ref_ligand is not None and pocket_center is None:
-        overrides["ref_ligand"] = str(ref_ligand)
-        overrides["pocket_center"] = None
-    elif pocket_center is not None and ref_ligand is None:
-        overrides["pocket_center"] = _parse_pocket_center(pocket_center)
-        overrides["ref_ligand"] = None
-    elif ref_ligand is not None and pocket_center is not None:
-        overrides["ref_ligand"] = str(ref_ligand)
-        overrides["pocket_center"] = _parse_pocket_center(pocket_center)
-    if pocket_buffer is not None:
-        overrides["pocket_buffer"] = float(pocket_buffer)
-    if include_hetatm is not None:
-        overrides["include_hetatm"] = bool(include_hetatm)
-
-    if cfg is None:
-        return load_inference_config(cli_overrides=overrides)
-    return replace(cfg, **overrides)
+    raw: dict[str, Any] = {
+        "out_dir": str(out_dir),
+        "protein_path": protein_pdb,
+        "poses": poses,
+        "batch_size": batch_size,
+        "sdf_mode": sdf_mode,
+        "out_csv": out_csv,
+        "seed": seed,
+        "vina_score": vina_score,
+        "vina_sf": vina_sf,
+        "rank_by": rank_by,
+        "ref_ligand": ref_ligand,
+        "pocket_center": pocket_center,
+        "pocket_buffer": pocket_buffer,
+        "include_hetatm": include_hetatm,
+    }
+    overrides = {k: v for k, v in raw.items() if v is not None}
+    return merge_inference_config(cfg, overrides)
 
 
 def _format_top_pose_log_metric(pose_results: Sequence[PoseResult]) -> str:
@@ -1192,30 +1173,30 @@ class DiffDock:
         protein_pdb: Path | str | None = None,
         ligands: Any = None,
         *,
-        type: str = "blind",
+        type: str | None = None,
         ref_ligand: Path | str | None = None,
         pocket_center: tuple[float, float, float] | None = None,
-        pocket_buffer: float = 10.0,
-        include_hetatm: bool = False,
-        poses: int = 10,
-        batch_size: int = 10,
-        sdf_mode: str = "single",
-        vina_score: bool = True,
-        vina_sf: str = "vina",
-        rank_by: str = "confidence",
-        posebusters: bool = True,
-        pb_mode: str = "dock",
-        pb_filter: str = "rank",
-        seed: int | None = 42,
-        inference_steps: int = 20,
+        pocket_buffer: float | None = None,
+        include_hetatm: bool | None = None,
+        poses: int | None = None,
+        batch_size: int | None = None,
+        sdf_mode: str | None = None,
+        vina_score: bool | None = None,
+        vina_sf: str | None = None,
+        rank_by: str | None = None,
+        posebusters: bool | None = None,
+        pb_mode: str | None = None,
+        pb_filter: str | None = None,
+        seed: int | None = _UNSET,
+        inference_steps: int | None = None,
         actual_steps: int | None = None,
-        ode: bool = False,
+        ode: bool | None = None,
         download_dir: Path | str | None = None,
         model_dir: Path | str | None = None,
         hf_repo_id: str | None = None,
         hf_revision: str | None = None,
         esm2_cache_dir: Path | str | None = None,
-        skip_confidence: bool = False,
+        skip_confidence: bool | None = None,
         cfg: InferenceConfig | None = None,
     ) -> None:
         """
@@ -1250,7 +1231,8 @@ class DiffDock:
         :param pb_filter: PoseBusters filtering/ranking policy: ``"rank"`` (default, promote
             ``pb_valid=True`` poses first), ``"none"`` (annotate only), or ``"drop"``
             (discard invalid poses).
-        :param seed: Default RNG seed for reproducible sampling (default ``42``).
+        :param seed: Default RNG seed for reproducible sampling (default ``42`` when ``cfg`` is
+            ``None``; pass ``None`` for an unseeded run).
         :param inference_steps: Total diffusion schedule steps (default ``20``).
         :param actual_steps: Reverse diffusion steps executed (``None`` resolves to ``19`` for
             ``type="blind"`` and ``20`` for ``type="pocket"``, capped to ``inference_steps``).
@@ -1261,24 +1243,21 @@ class DiffDock:
         :param hf_revision: Optional Hugging Face Hub revision/tag/commit override.
         :param esm2_cache_dir: Optional directory for SHA-256 cached ESM-2 embeddings.
         :param skip_confidence: If ``True``, skip loading and running the confidence model.
-        :param cfg: Optional base :class:`InferenceConfig` merged with explicit non-default options.
+        :param cfg: Optional base :class:`InferenceConfig` merged with any explicitly passed overrides.
         :raises ValueError: If ``type``, pocket parameters, inference hyperparameters, or step
             counts are invalid.
         """
         from diffdock_mlx.nn.weights import load_score_and_confidence_models
 
-        docking_type = str(type).strip().lower()
-        if docking_type not in VALID_DOCKING_TYPES:
-            raise ValueError(
-                f"Unsupported type {type!r}; expected one of {VALID_DOCKING_TYPES}."
-            )
-
-        if cfg is None:
-            overrides: dict[str, Any] = {
-                "type": docking_type,
+        overrides: dict[str, Any] = {
+            k: v
+            for k, v in {
+                "protein_path": protein_pdb,
+                "type": type,
+                "ref_ligand": ref_ligand,
+                "pocket_center": pocket_center,
                 "pocket_buffer": pocket_buffer,
                 "include_hetatm": include_hetatm,
-                "skip_confidence": skip_confidence,
                 "poses": poses,
                 "batch_size": batch_size,
                 "sdf_mode": sdf_mode,
@@ -1289,122 +1268,34 @@ class DiffDock:
                 "pb_mode": pb_mode,
                 "pb_filter": pb_filter,
                 "inference_steps": inference_steps,
+                "actual_steps": actual_steps,
                 "ode": ode,
-            }
-            if ref_ligand is not None:
-                overrides["ref_ligand"] = str(ref_ligand)
-            if pocket_center is not None:
-                overrides["pocket_center"] = pocket_center
-            if seed is not None:
-                overrides["seed"] = int(seed)
-            if actual_steps is not None:
-                overrides["actual_steps"] = int(actual_steps)
-            elif docking_type == "pocket":
-                overrides["actual_steps"] = int(inference_steps)
-            else:
-                overrides["actual_steps"] = min(19, int(inference_steps))
-            if protein_pdb is not None:
-                overrides["protein_path"] = str(protein_pdb)
-            if download_dir is not None:
-                overrides["download_dir"] = str(download_dir)
-            if model_dir is not None:
-                overrides["model_dir"] = str(model_dir)
-            if hf_repo_id is not None:
-                overrides["hf_repo_id"] = hf_repo_id
-            if hf_revision is not None:
-                overrides["hf_revision"] = hf_revision
-            if esm2_cache_dir is not None:
-                overrides["esm2_cache_dir"] = str(esm2_cache_dir)
-            eff_cfg = load_inference_config(cli_overrides=overrides)
-        else:
-            patch: dict[str, Any] = {}
-            if docking_type != "blind":
-                patch["type"] = docking_type
-            if protein_pdb is not None:
-                patch["protein_path"] = str(protein_pdb)
-            if ref_ligand is not None and pocket_center is None:
-                patch["ref_ligand"] = str(ref_ligand)
-                patch["pocket_center"] = None
-            elif pocket_center is not None and ref_ligand is None:
-                patch["pocket_center"] = _parse_pocket_center(pocket_center)
-                patch["ref_ligand"] = None
-            elif ref_ligand is not None and pocket_center is not None:
-                patch["ref_ligand"] = str(ref_ligand)
-                patch["pocket_center"] = _parse_pocket_center(pocket_center)
-            if pocket_buffer != 10.0:
-                patch["pocket_buffer"] = float(pocket_buffer)
-            if include_hetatm is not False:
-                patch["include_hetatm"] = bool(include_hetatm)
-            if skip_confidence is not False:
-                patch["skip_confidence"] = bool(skip_confidence)
-            if download_dir is not None:
-                patch["download_dir"] = str(download_dir)
-            if model_dir is not None:
-                patch["model_dir"] = str(model_dir)
-            if hf_repo_id is not None:
-                patch["hf_repo_id"] = hf_repo_id
-            if hf_revision is not None:
-                patch["hf_revision"] = hf_revision
-            if esm2_cache_dir is not None:
-                patch["esm2_cache_dir"] = str(esm2_cache_dir)
-            if poses != 10:
-                patch["poses"] = int(poses)
-            if batch_size != 10:
-                patch["batch_size"] = int(batch_size)
-            if sdf_mode != "single":
-                patch["sdf_mode"] = sdf_mode
-            if vina_score is not True:
-                patch["vina_score"] = bool(vina_score)
-            if vina_sf != "vina":
-                patch["vina_sf"] = vina_sf
-            if rank_by != "confidence":
-                patch["rank_by"] = rank_by
-            if posebusters is not True:
-                patch["posebusters"] = bool(posebusters)
-            if pb_mode != "dock":
-                patch["pb_mode"] = pb_mode
-            if pb_filter != "rank":
-                patch["pb_filter"] = pb_filter
-            if seed != 42:
-                patch["seed"] = seed
-            if inference_steps != 20:
-                patch["inference_steps"] = int(inference_steps)
-            if actual_steps is not None:
-                patch["actual_steps"] = int(actual_steps)
-            if ode is not False:
-                patch["ode"] = bool(ode)
-            if docking_type == "pocket" and cfg.type != "pocket":
-                from diffdock_mlx.config import load_bundled_default_inference_args
+                "download_dir": download_dir,
+                "model_dir": model_dir,
+                "hf_repo_id": hf_repo_id,
+                "hf_revision": hf_revision,
+                "esm2_cache_dir": esm2_cache_dir,
+                "skip_confidence": skip_confidence,
+            }.items()
+            if v is not None
+        }
+        if seed is not _UNSET:
+            overrides["seed"] = seed
+        elif cfg is None:
+            overrides["seed"] = 42
 
-                bundled_blind = load_bundled_default_inference_args()
-                for p_key, p_val in POCKET_DEFAULT_INFERENCE_ARGS.items():
-                    if p_key not in patch and getattr(cfg, p_key, None) == bundled_blind.get(p_key):
-                        patch[p_key] = p_val
-            eff_cfg = replace(cfg, **patch)
-            if eff_cfg.inference_steps <= 0:
-                raise ValueError(
-                    f"inference_steps must be positive, got {eff_cfg.inference_steps}"
-                )
-            if eff_cfg.effective_steps <= 0 or eff_cfg.effective_steps > eff_cfg.inference_steps:
-                raise ValueError(
-                    f"actual_steps ({eff_cfg.effective_steps}) must be in "
-                    f"[1, inference_steps={eff_cfg.inference_steps}]"
-                )
-
-        eff_skip_conf = bool(skip_confidence or eff_cfg.skip_confidence)
-        if eff_skip_conf != eff_cfg.skip_confidence:
-            eff_cfg = replace(eff_cfg, skip_confidence=eff_skip_conf)
+        eff_cfg = merge_inference_config(cfg, overrides)
 
         score_model, score_cfg, conf_model, conf_cfg = load_score_and_confidence_models(
             eff_cfg,
-            load_confidence=not eff_skip_conf,
+            load_confidence=not eff_cfg.skip_confidence,
         )
 
         self.cfg: InferenceConfig = eff_cfg
         self.type: str = eff_cfg.type
         self.protein_pdb: Path | str | None = protein_pdb
         self.ligands: Any = ligands
-        self.skip_confidence: bool = eff_skip_conf
+        self.skip_confidence: bool = eff_cfg.skip_confidence
         self.score_model: Any = score_model
         self.score_cfg: ModelConfig = score_cfg
         self.conf_model: Any | None = conf_model

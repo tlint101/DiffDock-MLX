@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Iterator, Mapping
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 from importlib import resources
 from pathlib import Path
 from types import MappingProxyType
@@ -410,6 +410,56 @@ def _coerce_inference_value(key: str, value: Any) -> Any:
     return value
 
 
+def _split_and_coerce_inference_fields(
+    mapping: Mapping[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Split a normalized mapping into coerced :class:`InferenceConfig` fields and extra keys."""
+    known: dict[str, Any] = {}
+    extra: dict[str, Any] = {}
+    for key, value in mapping.items():
+        if key in _INFERENCE_FIELD_NAMES:
+            known[key] = _coerce_inference_value(key, value)
+        else:
+            extra[key] = value
+    return known, extra
+
+
+def _apply_vina_and_pocket_override_rules(
+    target: dict[str, Any],
+    override_tier: Mapping[str, Any],
+) -> None:
+    """Apply ``rank_by='vina'`` auto-enable and ``ref_ligand``/``pocket_center`` mutual exclusion."""
+    if (
+        str(override_tier.get("rank_by") or "").strip().lower() == "vina"
+        and "vina_score" not in override_tier
+    ):
+        target["vina_score"] = True
+
+    ref_raw = override_tier.get("ref_ligand")
+    has_ref = ref_raw is not None and bool(str(ref_raw).strip())
+    center_raw = override_tier.get("pocket_center")
+    has_center = center_raw is not None and (
+        not isinstance(center_raw, str) or bool(center_raw.strip())
+    )
+    if has_ref and not has_center:
+        target["pocket_center"] = None
+    elif has_center and not has_ref:
+        target["ref_ligand"] = None
+
+
+def _validate_inference_config(cfg: InferenceConfig) -> InferenceConfig:
+    """Validate step counts and pose count on a resolved :class:`InferenceConfig`."""
+    if cfg.inference_steps <= 0:
+        raise ValueError(f"inference_steps must be positive, got {cfg.inference_steps}")
+    if cfg.effective_steps <= 0 or cfg.effective_steps > cfg.inference_steps:
+        raise ValueError(
+            f"actual_steps ({cfg.effective_steps}) must be in [1, inference_steps={cfg.inference_steps}]"
+        )
+    if cfg.poses <= 0:
+        raise ValueError(f"poses must be positive, got {cfg.poses}")
+    return cfg
+
+
 def load_inference_config(
     config_path: Path | str | None = None,
     cli_overrides: Mapping[str, Any] | None = None,
@@ -470,45 +520,83 @@ def load_inference_config(
     merged.update(norm_yaml)
     merged.update(norm_cli)
 
-    # Explicit CLI --rank_by vina overrides a YAML vina_score: false unless CLI also disabled it
-    if (
-        str(norm_cli.get("rank_by", "")).strip().lower() == "vina"
-        and "vina_score" not in norm_cli
+    _apply_vina_and_pocket_override_rules(merged, norm_cli)
+
+    # Resolve/clamp default actual_steps when inference_steps is overridden without actual_steps
+    if "actual_steps" not in norm_cli and (
+        "inference_steps" in norm_cli
+        or ("inference_steps" in norm_yaml and "actual_steps" not in norm_yaml)
     ):
-        merged["vina_score"] = True
+        eff_inf = _coerce_inference_value("inference_steps", merged.get("inference_steps"))
+        if eff_inf is not None and eff_inf > 0:
+            if effective_type == "pocket" and "actual_steps" not in norm_yaml:
+                merged["actual_steps"] = eff_inf
+            else:
+                cur_act = _coerce_inference_value("actual_steps", merged.get("actual_steps"))
+                if cur_act is not None and cur_act > eff_inf:
+                    merged["actual_steps"] = eff_inf
 
-    # Explicit CLI pocket site selection overrides the complementary YAML pocket field
-    cli_ref_raw = norm_cli.get("ref_ligand")
-    cli_has_ref_ligand = cli_ref_raw is not None and bool(str(cli_ref_raw).strip())
-    cli_center_raw = norm_cli.get("pocket_center")
-    cli_has_pocket_center = cli_center_raw is not None and (
-        not isinstance(cli_center_raw, str) or bool(cli_center_raw.strip())
-    )
-    if cli_has_ref_ligand and not cli_has_pocket_center:
-        merged["pocket_center"] = None
-    elif cli_has_pocket_center and not cli_has_ref_ligand:
-        merged["ref_ligand"] = None
-
-    kwargs: dict[str, Any] = {}
-    extra: dict[str, Any] = {}
-    for key, value in merged.items():
-        if key in _INFERENCE_FIELD_NAMES:
-            kwargs[key] = _coerce_inference_value(key, value)
-        else:
-            extra[key] = value
+    kwargs, extra = _split_and_coerce_inference_fields(merged)
     if extra:
         kwargs["extra"] = extra
 
-    cfg = InferenceConfig(**kwargs)
-    if cfg.inference_steps <= 0:
-        raise ValueError(f"inference_steps must be positive, got {cfg.inference_steps}")
-    if cfg.effective_steps <= 0 or cfg.effective_steps > cfg.inference_steps:
-        raise ValueError(
-            f"actual_steps ({cfg.effective_steps}) must be in [1, inference_steps={cfg.inference_steps}]"
+    return _validate_inference_config(InferenceConfig(**kwargs))
+
+
+def merge_inference_config(
+    base: InferenceConfig | None,
+    overrides: Mapping[str, Any] | None = None,
+) -> InferenceConfig:
+    """
+    Merge explicit overrides onto an optional base :class:`InferenceConfig`.
+
+    Delegates to :func:`load_inference_config` when ``base`` is ``None``. Otherwise applies
+    only keys present in ``overrides`` (preserving explicit ``None`` values), enforces
+    ``rank_by="vina"`` and pocket-site rules, switches untouched defaults symmetrically across
+    ``blind`` <-> ``pocket`` transitions, clamps omitted ``actual_steps``, and validates bounds.
+
+    :param base: Optional base :class:`InferenceConfig` to patch, or ``None`` to load defaults.
+    :param overrides: Optional mapping of explicit field overrides.
+    :return: Validated :class:`InferenceConfig` instance.
+    :raises ValueError: If any overridden field or step/pose bound is invalid.
+    """
+    if base is None:
+        return load_inference_config(cli_overrides=overrides)
+
+    norm = _normalize_tier_mapping(overrides, drop_none=False) if overrides is not None else {}
+    patch, extra_updates = _split_and_coerce_inference_fields(norm)
+    patch["extra"] = {**base.extra, **extra_updates} if extra_updates else dict(base.extra)
+
+    _apply_vina_and_pocket_override_rules(patch, patch)
+
+    raw_eff_type = patch.get("type", base.type)
+    eff_type = str(raw_eff_type).strip().lower() if raw_eff_type is not None else ""
+    switched_to_pocket = eff_type == "pocket" and base.type != "pocket"
+    switched_to_blind = eff_type == "blind" and base.type != "blind"
+    if switched_to_pocket or switched_to_blind:
+        bundled_blind = _normalize_tier_mapping(
+            load_bundled_default_inference_args(), drop_none=False
         )
-    if cfg.poses <= 0:
-        raise ValueError(f"poses must be positive, got {cfg.poses}")
-    return cfg
+        eff_inf = patch.get("inference_steps", base.inference_steps)
+        for p_key, p_val in POCKET_DEFAULT_INFERENCE_ARGS.items():
+            if p_key in patch:
+                continue
+            blind_val = _coerce_inference_value(p_key, bundled_blind.get(p_key))
+            from_val, to_val = (blind_val, p_val) if switched_to_pocket else (p_val, blind_val)
+            if getattr(base, p_key, None) == from_val:
+                if switched_to_pocket and p_key == "actual_steps" and eff_inf and eff_inf > 0:
+                    to_val = eff_inf
+                patch[p_key] = to_val
+
+    if "actual_steps" not in norm and (
+        "inference_steps" in norm or switched_to_pocket or switched_to_blind
+    ):
+        eff_inf = patch.get("inference_steps", base.inference_steps)
+        eff_act = patch.get("actual_steps", base.actual_steps)
+        if eff_inf is not None and eff_inf > 0 and eff_act is not None and eff_act > eff_inf:
+            patch["actual_steps"] = eff_inf
+
+    return _validate_inference_config(replace(base, **patch))
 
 
 @dataclass
@@ -816,4 +904,5 @@ __all__ = [
     "load_bundled_default_inference_args",
     "load_inference_config",
     "load_model_config",
+    "merge_inference_config",
 ]
