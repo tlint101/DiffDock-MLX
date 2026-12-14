@@ -404,10 +404,6 @@ class GaussianSmearing(nn.Module):
         self.coeff = -0.5 / (step * step)
         self._offset = mx.linspace(self.start, self.stop, self.num_gaussians)
 
-    @property
-    def offset(self) -> mx.array:
-        return self._offset
-
     def __call__(self, dist: mx.array) -> mx.array:
         diff = dist.reshape(-1, 1) - self._offset.reshape(1, -1)
         return mx.exp(self.coeff * (diff * diff))
@@ -419,7 +415,6 @@ def make_fc_block(
     out_dim: int,
     layers: int = 2,
     dropout: float = 0.0,
-    activation: str = "relu",
 ) -> nn.Sequential:
     """
     Create a multi-layer MLP matching ``models/layers.py:FCBlock``.
@@ -429,26 +424,19 @@ def make_fc_block(
     :param out_dim: Output feature dimension.
     :param layers: Number of linear layers (must be ``>= 2``).
     :param dropout: Dropout probability applied after intermediate activations.
-    :param activation: Activation name (``"relu"`` or ``"silu"``).
     :return: ``nn.Sequential`` MLP block.
-    :raises ValueError: If ``layers < 2`` or ``activation`` is unsupported.
+    :raises ValueError: If ``layers < 2``.
     """
     if layers < 2:
         raise ValueError(f"FCBlock requires layers >= 2, got {layers}")
-    if activation == "relu":
-        act_cls = nn.ReLU
-    elif activation == "silu":
-        act_cls = nn.SiLU
-    else:
-        raise ValueError(f"Unsupported activation {activation!r}")
 
     modules: list[nn.Module] = [
         nn.Linear(in_dim, hidden_dim),
-        act_cls(),
+        nn.ReLU(),
         nn.Dropout(dropout),
     ]
     for _ in range(layers - 2):
-        modules.extend([nn.Linear(hidden_dim, hidden_dim), act_cls(), nn.Dropout(dropout)])
+        modules.extend([nn.Linear(hidden_dim, hidden_dim), nn.ReLU(), nn.Dropout(dropout)])
     modules.append(nn.Linear(hidden_dim, out_dim))
     return nn.Sequential(*modules)
 
@@ -692,8 +680,6 @@ class FasterTensorProduct(nn.Module):
     :ivar in_irreps: Normalized input node irreps (``l <= 1``).
     :ivar sh_irreps: First-order spherical harmonic irreps (``1x0e + 1x1o``).
     :ivar out_irreps: Normalized output message irreps (``l <= 1``).
-    :ivar weight_shapes: Mapping from irrep key (``'0e'``, ``'1o'``, ``'1e'``,
-        ``'0o'``) to ``(in_paths, out_mul)`` weight matrix shapes.
     :ivar weight_numel: Total number of flat external weights expected per edge.
     """
 
@@ -772,7 +758,6 @@ class FasterTensorProduct(nn.Module):
         object.__setattr__(self, "irreps_in1", in_ir)
         object.__setattr__(self, "irreps_in2", sh)
         object.__setattr__(self, "irreps_out", out_ir)
-        object.__setattr__(self, "weight_shapes", weight_shapes)
         object.__setattr__(self, "weight_numel", weight_numel)
         object.__setattr__(self, "_in_slices", in_slices)
         object.__setattr__(self, "_out_order", out_order)
@@ -924,7 +909,6 @@ class TensorProductConvLayer(nn.Module):
         hidden_features: int | None = None,
         edge_groups: int = 1,
         tp_weights_layers: int = 2,
-        activation: str = "relu",
         preserve_unsimplified_sh: bool = False,
         use_custom_kernel: bool = True,
         faster: bool = False,
@@ -943,7 +927,6 @@ class TensorProductConvLayer(nn.Module):
         :param hidden_features: Hidden width of ``fc`` (defaults to ``n_edge_features``).
         :param edge_groups: Number of separate edge-weight MLPs (``1`` for single-group).
         :param tp_weights_layers: Number of linear layers in each ``fc`` block.
-        :param activation: Activation function name for ``fc`` (``"relu"`` or ``"silu"``).
         :param preserve_unsimplified_sh: Preserve unsimplified ``sh_irreps`` path ordering
             when ``faster=False``.
         :param use_custom_kernel: Enable custom Metal tensor-product kernels when ``faster=False``.
@@ -984,7 +967,6 @@ class TensorProductConvLayer(nn.Module):
                 self.tp.weight_numel,
                 layers=tp_weights_layers,
                 dropout=dropout,
-                activation=activation,
             )
         else:
             self.fc = [
@@ -994,7 +976,6 @@ class TensorProductConvLayer(nn.Module):
                     self.tp.weight_numel,
                     layers=tp_weights_layers,
                     dropout=dropout,
-                    activation=activation,
                 )
                 for _ in range(self.edge_groups)
             ]
