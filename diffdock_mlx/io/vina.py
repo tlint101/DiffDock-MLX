@@ -92,11 +92,12 @@ def _clean_receptor_pdb(
             alt = ln[16] if len(ln) > 16 else " "
             if alt not in (" ", "A"):
                 continue
+            out_ln = ln
             if alt == "A":
-                ln = ln[:16] + " " + ln[17:]
-            if default_his_to_hie and ln[17:20] == "HIS":
-                ln = ln[:17] + "HIE" + ln[20:]
-            kept.append(ln)
+                out_ln = out_ln[:16] + " " + out_ln[17:]
+            if default_his_to_hie and out_ln[17:20] == "HIS":
+                out_ln = out_ln[:17] + "HIE" + out_ln[20:]
+            kept.append(out_ln)
         elif ln.startswith(("TER", "END")):
             kept.append(ln)
     if not any(ln.startswith("END") for ln in kept):
@@ -160,12 +161,12 @@ def _prep_pose_ligand_model(
 
     preparator = meeko_mod.MoleculePreparation(rigid_macrocycles=True)
     mol_setups = preparator.prepare(mol_pose)
-    for setup in mol_setups:
-        pdbqt_str, is_ok, err_msg = meeko_mod.PDBQTWriterLegacy.write_string(setup)
-        if is_ok:
-            return parse_ligand_pdbqt_fn(pdbqt_str, is_string=True, name=pose_name)
+    if not mol_setups:
+        raise RuntimeError(f"Meeko produced no setups for {pose_name!r}")
+    pdbqt_str, is_ok, err_msg = meeko_mod.PDBQTWriterLegacy.write_string(mol_setups[0])
+    if not is_ok:
         raise RuntimeError(f"Meeko PDBQT conversion failed for {pose_name!r}: {err_msg}")
-    raise RuntimeError(f"Meeko produced no setups for {pose_name!r}")
+    return parse_ligand_pdbqt_fn(pdbqt_str, is_string=True, name=pose_name)
 
 
 def _ligand_active_coords(lig: Any, *, use_smina: bool) -> np.ndarray:

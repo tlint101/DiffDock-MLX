@@ -1165,7 +1165,8 @@ class DiffDockConfidenceModel(nn.Module):
         n_lig = int(inputs.lig_x.shape[0])
         n_rec = int(inputs.rec_x.shape[0])
         n_atom = int(inputs.atom_x.shape[0])
-        assert inputs.lig_edges.edge_attr is not None
+        if inputs.lig_edges.edge_attr is None:
+            raise ValueError("inputs.lig_edges.edge_attr must not be None")
         base_tensors: list[mx.array] = [
             inputs.lig_x,
             inputs.rec_x,

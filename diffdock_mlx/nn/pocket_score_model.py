@@ -1718,7 +1718,8 @@ class DiffDockAllAtomScoreModel(nn.Module):
         eff_so3 = float(inputs.so3_score_norm if ov_so3 is None else ov_so3)
         eff_tor = float(inputs.torus_score_norm if ov_tor is None else ov_tor)
 
-        assert inputs.lig_edges.edge_attr is not None
+        if inputs.lig_edges.edge_attr is None:
+            raise ValueError("inputs.lig_edges.edge_attr must not be None")
         base_tensors: list[mx.array] = [
             inputs.lig_x,
             inputs.lig_pos,

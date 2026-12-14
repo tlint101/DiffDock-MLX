@@ -572,7 +572,9 @@ class ESM2Model(nn.Module):
             hidden = self(tokens, has_padding=has_padding)
             mx.eval(hidden)
             hidden_np = np.asarray(hidden, dtype=np.float32)
-            for row_i, (orig_idx, res_len) in enumerate(zip(batch_indices, res_lengths)):
+            for row_i, (orig_idx, res_len) in enumerate(
+                zip(batch_indices, res_lengths, strict=True)
+            ):
                 results[orig_idx] = np.ascontiguousarray(
                     hidden_np[row_i, 1 : res_len + 1], dtype=np.float32
                 )

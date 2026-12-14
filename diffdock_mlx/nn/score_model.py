@@ -1466,7 +1466,8 @@ class DiffDockScoreModel(nn.Module):
             inputs.tor_edges is not None
         )
 
-        assert inputs.lig_edges.edge_attr is not None
+        if inputs.lig_edges.edge_attr is None:
+            raise ValueError("inputs.lig_edges.edge_attr must not be None")
         base_tensors: list[mx.array] = [
             inputs.lig_x,
             inputs.lig_pos,

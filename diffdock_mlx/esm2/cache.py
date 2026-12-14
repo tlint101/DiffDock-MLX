@@ -151,7 +151,7 @@ def compute_or_load_esm2_chain_embeddings(
                 missed_order,
                 max_tokens_per_batch=max_tokens_per_batch,
             )
-            for seq, emb in zip(missed_order, computed):
+            for seq, emb in zip(missed_order, computed, strict=True):
                 emb_f32 = np.ascontiguousarray(emb, dtype=np.float32)
                 _save_cached_embedding_atomic(
                     esm2_cache_path(seq, cache_dir=root, model_id=model_id),

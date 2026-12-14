@@ -336,10 +336,7 @@ def sample_vec(
     """
     vec = rng.standard_normal(3) if rng is not None else np.random.randn(3)
     norm = float(np.linalg.norm(vec))
-    if norm < 1e-12:
-        vec = np.array([1.0, 0.0, 0.0], dtype=np.float64)
-    else:
-        vec = vec / norm
+    vec = np.array([1.0, 0.0, 0.0], dtype=np.float64) if norm < 1e-12 else vec / norm
     return (vec * sample(eps, rng=rng, cache_dir=cache_dir, table=table)).astype(np.float64)
 
 

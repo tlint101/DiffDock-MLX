@@ -106,7 +106,7 @@ def set_score_norm_override(values: ScoreNormOverride) -> None:
     if isinstance(values, tuple) and len(values) == 2:
         sigmas, norms = values
         _SCORE_NORM_OVERRIDE = {
-            int(_sigma_to_index(float(s))): float(v) for s, v in zip(sigmas, norms)
+            int(_sigma_to_index(float(s))): float(v) for s, v in zip(sigmas, norms, strict=True)
         }
         return
 

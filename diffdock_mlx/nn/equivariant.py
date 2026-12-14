@@ -704,7 +704,7 @@ class FasterTensorProduct(nn.Module):
 
         in_slices: tuple[tuple[str, int, int, int, int], ...] = tuple(
             (str(part.ir), sl.start, sl.stop, part.mul, part.ir.l)
-            for part, sl in zip(in_ir, in_ir.slices())
+            for part, sl in zip(in_ir, in_ir.slices(), strict=True)
         )
         out_order: tuple[str, ...] = tuple(str(part.ir) for part in out_ir)
 
