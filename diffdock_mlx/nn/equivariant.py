@@ -56,18 +56,9 @@ class EquivariantBatchNorm(nn.Module):
         eps: float = 1e-5,
         momentum: float = 0.1,
         affine: bool = True,
-        reduce: str = "mean",
-        instance: bool = False,
         include_bias: bool = True,
-        normalization: str = "component",
     ) -> None:
         super().__init__()
-        if reduce not in ("mean", "max"):
-            raise ValueError(f"reduce must be 'mean' or 'max', got {reduce!r}")
-        if normalization not in ("component", "norm"):
-            raise ValueError(
-                f"normalization must be 'component' or 'norm', got {normalization!r}"
-            )
         if eps <= 0.0:
             raise ValueError(f"eps must be positive, got {eps}")
 
@@ -77,10 +68,7 @@ class EquivariantBatchNorm(nn.Module):
         self.eps = float(eps)
         self.momentum = float(momentum)
         self.affine = bool(affine)
-        self.reduce = reduce
-        self.instance = bool(instance)
         self.include_bias = bool(include_bias)
-        self.normalization = normalization
 
         # Precompute static irrep layout metadata outside Module's dict state so
         # `self.state` and `self.parameters()` contain only tensor parameters/buffers.
@@ -91,10 +79,9 @@ class EquivariantBatchNorm(nn.Module):
         self._num_scalar: int = sum(mul for mul, _, is_scalar in layout if is_scalar)
         self._num_features: int = self.irreps.num_irreps
 
-        if not self.instance:
-            self.running_mean = mx.zeros((self._num_scalar,), dtype=mx.float32)
-            self.running_var = mx.ones((self._num_features,), dtype=mx.float32)
-            self.freeze(keys=["running_mean", "running_var"], recurse=False)
+        self.running_mean = mx.zeros((self._num_scalar,), dtype=mx.float32)
+        self.running_var = mx.ones((self._num_features,), dtype=mx.float32)
+        self.freeze(keys=["running_mean", "running_var"], recurse=False)
 
         if self.affine:
             self.weight = mx.ones((self._num_features,), dtype=mx.float32)
@@ -104,14 +91,12 @@ class EquivariantBatchNorm(nn.Module):
     def unfreeze(self, *args, **kwargs):
         """Keep running statistics frozen buffers matching ``mlx.nn.BatchNorm``."""
         super().unfreeze(*args, **kwargs)
-        if not self.instance:
-            self.freeze(keys=["running_mean", "running_var"], recurse=False)
+        self.freeze(keys=["running_mean", "running_var"], recurse=False)
 
     def _extra_repr(self) -> str:
         return (
             f"{self.irreps}, eps={self.eps}, momentum={self.momentum}, "
-            f"affine={self.affine}, include_bias={self.include_bias}, "
-            f"normalization={self.normalization!r}"
+            f"affine={self.affine}, include_bias={self.include_bias}"
         )
 
     def _eval_forward(self, x: mx.array) -> mx.array:
@@ -161,8 +146,8 @@ class EquivariantBatchNorm(nn.Module):
             return out
         return x * scale_vec
 
-    def _train_or_instance_forward(self, x: mx.array) -> mx.array:
-        """Training / instance-norm forward pass matching PyTorch ``e3nn.nn.BatchNorm``."""
+    def _train_forward(self, x: mx.array) -> mx.array:
+        """Training-mode batch normalization forward pass matching PyTorch ``e3nn.nn.BatchNorm``."""
         orig_shape = x.shape
         batch = orig_shape[0]
         dim_total = orig_shape[-1]
@@ -185,43 +170,24 @@ class EquivariantBatchNorm(nn.Module):
             ix += width
 
             if is_scalar:
-                if self.instance:
-                    field_mean = mx.mean(field, axis=1).reshape(batch, mul)
-                    field = field - field_mean.reshape(batch, 1, mul, 1)
-                else:
-                    field_mean = mx.mean(field, axis=(0, 1)).reshape(mul)
-                    field = field - field_mean.reshape(1, 1, mul, 1)
-                    rm = self.running_mean[scalar_cursor : scalar_cursor + mul]
-                    new_means.append(
-                        (1.0 - self.momentum) * rm
-                        + self.momentum * mx.stop_gradient(field_mean)
-                    )
-
-            if self.normalization == "norm":
-                field_norm = mx.sum(field * field, axis=-1)
-            else:
-                field_norm = mx.mean(field * field, axis=-1)
-
-            if self.reduce == "mean":
-                field_norm = mx.mean(field_norm, axis=1)
-            else:
-                field_norm = mx.max(field_norm, axis=1)
-
-            if self.instance:
-                scale = mx.rsqrt(field_norm + self.eps)
-                if self.affine:
-                    scale = scale * self.weight[feature_cursor : feature_cursor + mul]
-                field = field * scale.reshape(batch, 1, mul, 1)
-            else:
-                var = mx.mean(field_norm, axis=0)
-                rv = self.running_var[feature_cursor : feature_cursor + mul]
-                new_vars.append(
-                    (1.0 - self.momentum) * rv + self.momentum * mx.stop_gradient(var)
+                field_mean = mx.mean(field, axis=(0, 1)).reshape(mul)
+                field = field - field_mean.reshape(1, 1, mul, 1)
+                rm = self.running_mean[scalar_cursor : scalar_cursor + mul]
+                new_means.append(
+                    (1.0 - self.momentum) * rm
+                    + self.momentum * mx.stop_gradient(field_mean)
                 )
-                scale = mx.rsqrt(var + self.eps)
-                if self.affine:
-                    scale = scale * self.weight[feature_cursor : feature_cursor + mul]
-                field = field * scale.reshape(1, 1, mul, 1)
+
+            field_norm = mx.mean(field * field, axis=-1)
+            var = mx.mean(field_norm, axis=(0, 1))
+            rv = self.running_var[feature_cursor : feature_cursor + mul]
+            new_vars.append(
+                (1.0 - self.momentum) * rv + self.momentum * mx.stop_gradient(var)
+            )
+            scale = mx.rsqrt(var + self.eps)
+            if self.affine:
+                scale = scale * self.weight[feature_cursor : feature_cursor + mul]
+            field = field * scale.reshape(1, 1, mul, 1)
 
             if is_scalar:
                 if self.affine and self.include_bias:
@@ -232,11 +198,10 @@ class EquivariantBatchNorm(nn.Module):
             feature_cursor += mul
             out_chunks.append(field.reshape(batch, sample_count, width))
 
-        if self.training and not self.instance:
-            if new_means:
-                self.running_mean = mx.concatenate(new_means, axis=0)
-            if new_vars:
-                self.running_var = mx.concatenate(new_vars, axis=0)
+        if new_means:
+            self.running_mean = mx.concatenate(new_means, axis=0)
+        if new_vars:
+            self.running_var = mx.concatenate(new_vars, axis=0)
 
         if not out_chunks:
             return x
@@ -251,9 +216,9 @@ class EquivariantBatchNorm(nn.Module):
             raise ValueError(
                 f"Expected last dimension {self.irreps.dim} for irreps {self.irreps}, got {x.shape[-1]}"
             )
-        if not self.training and not self.instance:
+        if not self.training:
             return self._eval_forward(x)
-        return self._train_or_instance_forward(x)
+        return self._train_forward(x)
 
 
 def scatter_sum(
