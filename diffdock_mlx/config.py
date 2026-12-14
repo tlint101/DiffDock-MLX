@@ -477,6 +477,18 @@ def load_inference_config(
     ):
         merged["vina_score"] = True
 
+    # Explicit CLI pocket site selection overrides the complementary YAML pocket field
+    cli_ref_raw = norm_cli.get("ref_ligand")
+    cli_has_ref_ligand = cli_ref_raw is not None and bool(str(cli_ref_raw).strip())
+    cli_center_raw = norm_cli.get("pocket_center")
+    cli_has_pocket_center = cli_center_raw is not None and (
+        not isinstance(cli_center_raw, str) or bool(cli_center_raw.strip())
+    )
+    if cli_has_ref_ligand and not cli_has_pocket_center:
+        merged["pocket_center"] = None
+    elif cli_has_pocket_center and not cli_has_ref_ligand:
+        merged["ref_ligand"] = None
+
     kwargs: dict[str, Any] = {}
     extra: dict[str, Any] = {}
     for key, value in merged.items():
