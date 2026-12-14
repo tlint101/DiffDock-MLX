@@ -10,14 +10,17 @@ while caching precomputed lookup tables cleanly under
 from __future__ import annotations
 
 import os
+import sys
 import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import overload
+from typing import TYPE_CHECKING, overload
 
-import mlx.core as mx
 import numpy as np
+
+if TYPE_CHECKING:
+    import mlx.core as mx
 
 MIN_EPS: float = 0.0005
 MAX_EPS: float = 4.0
@@ -436,13 +439,14 @@ def score_norm(
     :raises ValueError: If ``table`` is not supported.
     """
     spec = _resolve_table_spec(table)
-    is_mlx = isinstance(eps, mx.array)
+    mx_mod = sys.modules.get("mlx.core")
+    is_mlx = mx_mod is not None and isinstance(eps, mx_mod.array)
     eps_np = np.asarray(eps, dtype=np.float64)
     tables = get_so3_tables(cache_dir=cache_dir, table=table)
     idx = _eps_to_index(eps_np, spec=spec)
     out = np.asarray(tables.exp_score_norms[idx], dtype=np.float32)
-    if is_mlx:
-        return mx.array(out, dtype=mx.float32)
+    if is_mlx and mx_mod is not None:
+        return mx_mod.array(out, dtype=mx_mod.float32)
     return out
 
 

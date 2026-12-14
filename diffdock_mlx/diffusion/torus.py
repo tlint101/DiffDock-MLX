@@ -18,14 +18,17 @@ Matches ``gcorso/DiffDock`` ``v1.1.3`` (``utils/torus.py``, ``utils/torsion.py``
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import overload
+from typing import TYPE_CHECKING, overload
 
-import mlx.core as mx
 import numpy as np
+
+if TYPE_CHECKING:
+    import mlx.core as mx
 
 from diffdock_mlx.diffusion.so3 import (
     DEFAULT_TABLES_CACHE_DIR,
@@ -358,7 +361,8 @@ def score_norm(
     cache_dir: Path | str | None = None,
 ) -> np.ndarray | mx.array:
     """Look up expected squared torus score ``E[score(X, sigma)^2]``."""
-    is_mlx = isinstance(sigma, mx.array)
+    mx_mod = sys.modules.get("mlx.core")
+    is_mlx = mx_mod is not None and isinstance(sigma, mx_mod.array)
     sig_np = np.asarray(sigma, dtype=np.float64)
     idx = _sigma_to_index(sig_np)
 
@@ -384,8 +388,8 @@ def score_norm(
         base = _load_score_norm_table(cache_dir=cache_dir)
         out = np.asarray(base[idx], dtype=np.float64)
 
-    if is_mlx:
-        return mx.array(out.astype(np.float32), dtype=mx.float32)
+    if is_mlx and mx_mod is not None:
+        return mx_mod.array(out.astype(np.float32), dtype=mx_mod.float32)
     return out
 
 

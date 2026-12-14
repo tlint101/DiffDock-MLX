@@ -12,8 +12,6 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-import mlx.core as mx
-
 from diffdock_mlx.config import ModelConfig, load_model_config
 
 DEFAULT_HF_REPO_ID = "Tlint101/DiffDock-MLX"
@@ -543,6 +541,8 @@ def load_single_model(
         raise FileNotFoundError(f"Missing safetensors weights file: {st_path}")
 
     model = _instantiate_model(model_cls, params, use_custom_kernel=use_custom_kernel)
+
+    import mlx.core as mx
 
     loaded = mx.load(str(st_path))
     if not isinstance(loaded, dict):

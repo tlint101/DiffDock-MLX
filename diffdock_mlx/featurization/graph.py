@@ -36,14 +36,17 @@ Edge Direction Conventions (CRITICAL — Verified Against ``gcorso/DiffDock@v1.1
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
-import mlx.core as mx
 import numpy as np
 from scipy.spatial import cKDTree
 from scipy.spatial.distance import cdist
 
 from diffdock_mlx.featurization.ligand import IN_LIG_EDGE_FEATURES, LigandData
 from diffdock_mlx.featurization.protein import ReceptorData
+
+if TYPE_CHECKING:
+    import mlx.core as mx
 
 EDGE_BUCKETS: tuple[int, ...] = (64, 128, 256, 512, 1024, 2048, 4096, 8192)
 _FALLBACK_BUCKET_STEP: int = 1024
@@ -389,6 +392,8 @@ def pad_edges_to_bucket(
         padded_attr = None
 
     if as_mlx:
+        import mlx.core as mx
+
         return PaddedEdges(
             edge_src=mx.array(padded_src),
             edge_dst=mx.array(padded_dst),
