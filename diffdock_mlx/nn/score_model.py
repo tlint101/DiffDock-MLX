@@ -616,6 +616,10 @@ class DiffDockScoreModel(nn.Module):
         super().__init__()
         if smooth_edges:
             raise NotImplementedError("smooth_edges=True is not used by DiffDock-L v1.1")
+        if separate_noise_schedule:
+            raise NotImplementedError(
+                "separate_noise_schedule=True is not supported by DiffDockScoreModel"
+            )
 
         self.ns = int(ns)
         self.nv = int(nv)
@@ -624,12 +628,8 @@ class DiffDockScoreModel(nn.Module):
         self.sh_lmax = int(sh_lmax)
         self.sh_irreps = o3.Irreps.spherical_harmonics(self.sh_lmax)
         self.in_lig_edge_features = int(in_lig_edge_features)
-        self.separate_noise_schedule = bool(separate_noise_schedule)
-        self.asyncronous_noise_schedule = bool(asyncronous_noise_schedule)
         self.base_sigma_embed_dim = int(sigma_embed_dim)
-        self.sigma_embed_dim = self.base_sigma_embed_dim * (
-            3 if self.separate_noise_schedule else 1
-        )
+        self.sigma_embed_dim = self.base_sigma_embed_dim
         self.distance_embed_dim = int(distance_embed_dim)
         self.cross_distance_embed_dim = int(cross_distance_embed_dim)
         self.lig_max_radius = float(lig_max_radius)
@@ -641,12 +641,9 @@ class DiffDockScoreModel(nn.Module):
         self.lm_embedding_dim = int(lm_embedding_dim)
         self.no_torsion = bool(no_torsion)
         self.scale_by_sigma = bool(scale_by_sigma)
-        self.norm_by_sigma = bool(norm_by_sigma)
         self.use_second_order_repr = bool(use_second_order_repr)
         self.batch_norm = bool(batch_norm)
-        self.dynamic_max_cross = bool(dynamic_max_cross)
         self.dropout = float(dropout)
-        self.smooth_edges = bool(smooth_edges)
         self.odd_parity = bool(odd_parity)
         self.fixed_center_conv = bool(fixed_center_conv)
         self.no_aminoacid_identities = bool(no_aminoacid_identities)
@@ -1043,20 +1040,6 @@ class DiffDockScoreModel(nn.Module):
             num_residues=n_rec,
         )
 
-    def _compute_time_embedding(
-        self, t_tr: mx.array, t_rot: mx.array, t_tor: mx.array
-    ) -> mx.array:
-        if self.separate_noise_schedule:
-            return mx.concatenate(
-                [
-                    self.timestep_emb_func(t_tr),
-                    self.timestep_emb_func(t_rot),
-                    self.timestep_emb_func(t_tor),
-                ],
-                axis=1,
-            )
-        return self.timestep_emb_func(t_tr)
-
     def _forward_core(
         self,
         lig_x: mx.array,
@@ -1087,8 +1070,6 @@ class DiffDockScoreModel(nn.Module):
         rl_vec: mx.array,
         rl_mask: mx.array,
         t_tr: mx.array,
-        t_rot: mx.array,
-        t_tor: mx.array,
         tr_sigma: mx.array,
         so3_score_norm: mx.array,
         torus_score_norm: mx.array,
@@ -1151,8 +1132,8 @@ class DiffDockScoreModel(nn.Module):
             intermediates["rec_post_emb_layers"] = rec_node_base
 
         # Timestep injection into receptor (strictly AFTER rec_emb_layers)
-        graph_sigma_emb = self._compute_time_embedding(t_tr, t_rot, t_tor)  # (1, sigma_dim)
-        rec_sigma_emb = self.rec_sigma_embedding(self.timestep_emb_func(t_tr))  # (1, ns)
+        graph_sigma_emb = self.timestep_emb_func(t_tr)  # (1, sigma_dim)
+        rec_sigma_emb = self.rec_sigma_embedding(graph_sigma_emb)  # (1, ns)
         rec_node_attr = mx.concatenate(
             [rec_node_base[:, : self.ns] + rec_sigma_emb, rec_node_base[:, self.ns :]],
             axis=1,
@@ -1515,8 +1496,6 @@ class DiffDockScoreModel(nn.Module):
             inputs.rl_edges.edge_vec,
             inputs.rl_edges.edge_mask,
             mx.array([inputs.t_tr], dtype=mx.float32),
-            mx.array([inputs.t_rot], dtype=mx.float32),
-            mx.array([inputs.t_tor], dtype=mx.float32),
             mx.array(inputs.tr_sigma, dtype=mx.float32),
             mx.array(inputs.so3_score_norm, dtype=mx.float32),
             mx.array(inputs.torus_score_norm, dtype=mx.float32),
@@ -1574,8 +1553,8 @@ class DiffDockScoreModel(nn.Module):
         has_torsion: bool,
         capture_intermediates: bool = False,
     ):
-        core = flat_args[:33]
-        cursor = 33
+        core = flat_args[:31]
+        cursor = 31
         if use_rec_cache:
             if num_graphs == 1:
                 cached_rec_node, cached_rec_edge, cached_rec_sh = flat_args[

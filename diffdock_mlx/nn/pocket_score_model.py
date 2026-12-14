@@ -71,8 +71,6 @@ class AllAtomScoreModelInputs:
     :ivar tor_edges: Bucket-padded torsion readout edges ``[bond_dst, lig_src]``, or
         ``None`` for rigid ligands (``K == 0``).
     :ivar t_tr: Translation diffusion time in ``[0, 1]``.
-    :ivar t_rot: Rotation diffusion time in ``[0, 1]``.
-    :ivar t_tor: Torsion diffusion time in ``[0, 1]``.
     :ivar tr_sigma: Translation noise level ``sigma_tr``.
     :ivar so3_score_norm: Precomputed Pocket IGSO(3) expected score norm for ``rot_sigma``.
     :ivar torus_score_norm: Precomputed wrapped-normal torus expected score norm for ``tor_sigma``.
@@ -93,8 +91,6 @@ class AllAtomScoreModelInputs:
     tor_bonds: mx.array
     tor_edges: PaddedEdges | None
     t_tr: float
-    t_rot: float
-    t_tor: float
     tr_sigma: float
     so3_score_norm: float
     torus_score_norm: float
@@ -245,8 +241,8 @@ def prepare_all_atom_score_inputs(
     tor_bonds: np.ndarray,
     tor_edge_index: np.ndarray,
     t_tr: float,
-    t_rot: float,
-    t_tor: float,
+    t_rot: float = 0.0,
+    t_tor: float = 0.0,
     tr_sigma: float,
     rot_sigma: float | None = None,
     tor_sigma: float | None = None,
@@ -280,8 +276,8 @@ def prepare_all_atom_score_inputs(
     :param tor_bonds: Rotatable ligand bond atom pairs ``(2, K)``.
     :param tor_edge_index: Torsion readout ``[bond_dst, lig_src]`` edge indices ``(2, E_tor)``.
     :param t_tr: Translation diffusion time in ``[0, 1]``.
-    :param t_rot: Rotation diffusion time in ``[0, 1]``.
-    :param t_tor: Torsion diffusion time in ``[0, 1]``.
+    :param t_rot: Ignored signature-parity parameter (only ``t_tr`` is embedded).
+    :param t_tor: Ignored signature-parity parameter (only ``t_tr`` is embedded).
     :param tr_sigma: Translation noise level ``sigma_tr``.
     :param rot_sigma: Optional rotation noise level used to compute ``pocket_so3_score_norm``
         if ``so3_score_norm`` and ``override_score_norm`` are omitted.
@@ -297,6 +293,7 @@ def prepare_all_atom_score_inputs(
     :return: Populated :class:`AllAtomScoreModelInputs` ready for :class:`DiffDockAllAtomScoreModel`.
     :raises ValueError: If ``num_graphs <= 0``.
     """
+    del t_rot, t_tor
     n_graphs = int(num_graphs)
     if n_graphs <= 0:
         raise ValueError(f"num_graphs must be positive, got {num_graphs}")
@@ -391,8 +388,6 @@ def prepare_all_atom_score_inputs(
         tor_bonds=mx.array(tor_b),
         tor_edges=tor_edges,
         t_tr=float(t_tr),
-        t_rot=float(t_rot),
-        t_tor=float(t_tor),
         tr_sigma=float(tr_sigma),
         so3_score_norm=so3_sn,
         torus_score_norm=torus_sn,
@@ -407,8 +402,8 @@ def prepare_all_atom_score_inputs_from_graph(
     esm_embeddings: np.ndarray | None = None,
     *,
     t_tr: float,
-    t_rot: float,
-    t_tor: float,
+    t_rot: float = 0.0,
+    t_tor: float = 0.0,
     tr_sigma: float,
     rot_sigma: float,
     tor_sigma: float,
@@ -425,8 +420,8 @@ def prepare_all_atom_score_inputs_from_graph(
     :param ligand: Featurized ``LigandData`` providing ligand node features.
     :param esm_embeddings: Optional pocket/receptor ESM-2 embeddings ``(N_rec, 1280)``.
     :param t_tr: Translation diffusion time in ``[0, 1]``.
-    :param t_rot: Rotation diffusion time in ``[0, 1]``.
-    :param t_tor: Torsion diffusion time in ``[0, 1]``.
+    :param t_rot: Ignored signature-parity parameter (only ``t_tr`` is embedded).
+    :param t_tor: Ignored signature-parity parameter (only ``t_tr`` is embedded).
     :param tr_sigma: Translation noise level ``sigma_tr``.
     :param rot_sigma: Rotation noise level ``sigma_rot``.
     :param tor_sigma: Torsion noise level ``sigma_tor``.
@@ -438,6 +433,7 @@ def prepare_all_atom_score_inputs_from_graph(
     :return: Bucket-padded :class:`AllAtomScoreModelInputs` for a single pose.
     :raises ValueError: If neither ``esm_embeddings`` nor ``full_rec_x`` is provided.
     """
+    del t_rot, t_tor
     if full_rec_x is not None:
         rec_x = (
             full_rec_x
@@ -470,8 +466,6 @@ def prepare_all_atom_score_inputs_from_graph(
         tor_bonds=step_graph.tor_bonds,
         tor_edge_index=step_graph.tor_edge_index,
         t_tr=t_tr,
-        t_rot=t_rot,
-        t_tor=t_tor,
         tr_sigma=tr_sigma,
         rot_sigma=rot_sigma,
         tor_sigma=tor_sigma,
@@ -488,8 +482,8 @@ def prepare_all_atom_score_inputs_batch(
     esm_embeddings: np.ndarray | None = None,
     *,
     t_tr: float,
-    t_rot: float,
-    t_tor: float,
+    t_rot: float = 0.0,
+    t_tor: float = 0.0,
     tr_sigma: float,
     rot_sigma: float,
     tor_sigma: float,
@@ -507,8 +501,8 @@ def prepare_all_atom_score_inputs_batch(
     :param ligand: Featurized ``LigandData`` providing ligand node features.
     :param esm_embeddings: Optional pocket/receptor ESM-2 embeddings ``(N_rec, 1280)``.
     :param t_tr: Translation diffusion time in ``[0, 1]``.
-    :param t_rot: Rotation diffusion time in ``[0, 1]``.
-    :param t_tor: Torsion diffusion time in ``[0, 1]``.
+    :param t_rot: Ignored signature-parity parameter (only ``t_tr`` is embedded).
+    :param t_tor: Ignored signature-parity parameter (only ``t_tr`` is embedded).
     :param tr_sigma: Translation noise level ``sigma_tr``.
     :param rot_sigma: Rotation noise level ``sigma_rot``.
     :param tor_sigma: Torsion noise level ``sigma_tor``.
@@ -521,6 +515,7 @@ def prepare_all_atom_score_inputs_batch(
     :raises ValueError: If ``step_graphs`` is empty, atom/torsion counts differ across poses,
         or neither ``esm_embeddings`` nor ``full_rec_x`` is provided.
     """
+    del t_rot, t_tor
     num_graphs = len(step_graphs)
     if num_graphs == 0:
         raise ValueError("step_graphs must be non-empty")
@@ -530,8 +525,6 @@ def prepare_all_atom_score_inputs_batch(
             ligand,
             esm_embeddings,
             t_tr=t_tr,
-            t_rot=t_rot,
-            t_tor=t_tor,
             tr_sigma=tr_sigma,
             rot_sigma=rot_sigma,
             tor_sigma=tor_sigma,
@@ -664,8 +657,6 @@ def prepare_all_atom_score_inputs_batch(
         tor_bonds=tor_bonds_all,
         tor_edge_index=tor_ei_all,
         t_tr=t_tr,
-        t_rot=t_rot,
-        t_tor=t_tor,
         tr_sigma=tr_sigma,
         rot_sigma=rot_sigma,
         tor_sigma=tor_sigma,
@@ -760,7 +751,8 @@ class DiffDockAllAtomScoreModel(nn.Module):
         :param norm_by_sigma: Unsupported legacy normalization flag (must be ``False``).
         :param use_second_order_repr: Include ``l = 2`` node irreps when ``True``.
         :param batch_norm: Enable ``EquivariantBatchNorm`` in conv layers (default ``True``).
-        :param dynamic_max_cross: Informational flag recording dynamic cross cutoff mode.
+        :param dynamic_max_cross: Accepted for config-signature parity (ignored here;
+            applied during graph construction).
         :param dropout: Dropout probability inside MLPs.
         :param smooth_edges: Unsupported smooth edge weighting flag (must be ``False``).
         :param odd_parity: Restrict readout heads to odd parity when ``True``.
@@ -806,8 +798,6 @@ class DiffDockAllAtomScoreModel(nn.Module):
         self.sh_lmax = int(sh_lmax)
         self.sh_irreps = o3.Irreps.spherical_harmonics(self.sh_lmax)
         self.in_lig_edge_features = int(in_lig_edge_features)
-        self.separate_noise_schedule = False
-        self.asyncronous_noise_schedule = False
         self.base_sigma_embed_dim = int(sigma_embed_dim)
         self.sigma_embed_dim = self.base_sigma_embed_dim
         self.distance_embed_dim = int(distance_embed_dim)
@@ -830,12 +820,9 @@ class DiffDockAllAtomScoreModel(nn.Module):
         self.use_old_atom_encoder = bool(use_old_atom_encoder)
         self.no_torsion = bool(no_torsion)
         self.scale_by_sigma = bool(scale_by_sigma)
-        self.norm_by_sigma = False
         self.use_second_order_repr = bool(use_second_order_repr)
         self.batch_norm = bool(batch_norm)
-        self.dynamic_max_cross = bool(dynamic_max_cross)
         self.dropout = float(dropout)
-        self.smooth_edges = False
         self.odd_parity = bool(odd_parity)
         self.fixed_center_conv = bool(fixed_center_conv)
         self.flexible_sidechains = False
