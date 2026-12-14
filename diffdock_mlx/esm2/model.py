@@ -593,26 +593,44 @@ class ESM2Model(nn.Module):
 
         Defaults to ``./models/esm2`` (or ``<download_dir>/esm2`` when
         ``DIFFDOCK_MLX_DOWNLOAD_DIR`` is set), never writing to ``~/.cache/huggingface/hub/``.
+        When ``local_dir`` is omitted, non-default ``model_id`` values and explicit
+        ``revision`` pins are isolated into subdirectories under that root.
 
         :param model_id: Hugging Face repository ID for ESM-2 weights.
         :param local_dir: Optional local directory to reuse or download weights into.
         :param revision: Optional Hugging Face revision (branch, tag, or commit hash).
         :param local_files_only: If ``True``, disallow network downloads.
         :return: Loaded ``ESM2Model`` in ``eval()`` mode.
+        :raises ValueError: If ``model_id`` (or a provided ``revision``) is empty/invalid.
         :raises TypeError: If the loaded safetensors file is not a tensor dictionary.
         """
         from diffdock_mlx.nn.weights import (
             _is_esm2_model_dir,
             _is_offline_mode,
+            _repo_id_slug,
             resolve_esm2_model_dir,
         )
 
-        target_dir = (
-            Path(local_dir).expanduser()
-            if local_dir is not None
-            else resolve_esm2_model_dir()
-        )
-        if revision is None and _is_esm2_model_dir(target_dir):
+        normalized_model_id = model_id.strip()
+        if not normalized_model_id:
+            raise ValueError("ESM-2 model_id must be a non-empty string.")
+
+        normalized_revision: str | None = None
+        if revision is not None:
+            normalized_revision = revision.strip()
+            if not normalized_revision:
+                raise ValueError("ESM-2 revision must be a non-empty string when provided.")
+
+        if local_dir is not None:
+            target_dir = Path(local_dir).expanduser()
+        else:
+            target_dir = resolve_esm2_model_dir()
+            if normalized_model_id != DEFAULT_ESM2_MODEL_ID:
+                target_dir = target_dir / _repo_id_slug(normalized_model_id)
+            if normalized_revision is not None:
+                target_dir = target_dir / f"rev__{_repo_id_slug(normalized_revision)}"
+
+        if normalized_revision is None and _is_esm2_model_dir(target_dir):
             config_path = str(target_dir / "config.json")
             vocab_path = str(target_dir / "vocab.txt")
             weights_path = str(target_dir / "model.safetensors")
@@ -620,23 +638,23 @@ class ESM2Model(nn.Module):
             target_dir.mkdir(parents=True, exist_ok=True)
             offline = bool(local_files_only or _is_offline_mode())
             config_path = hf_hub_download(
-                repo_id=model_id,
+                repo_id=normalized_model_id,
                 filename="config.json",
-                revision=revision,
+                revision=normalized_revision,
                 local_dir=str(target_dir),
                 local_files_only=offline,
             )
             vocab_path = hf_hub_download(
-                repo_id=model_id,
+                repo_id=normalized_model_id,
                 filename="vocab.txt",
-                revision=revision,
+                revision=normalized_revision,
                 local_dir=str(target_dir),
                 local_files_only=offline,
             )
             weights_path = hf_hub_download(
-                repo_id=model_id,
+                repo_id=normalized_model_id,
                 filename="model.safetensors",
-                revision=revision,
+                revision=normalized_revision,
                 local_dir=str(target_dir),
                 local_files_only=offline,
             )

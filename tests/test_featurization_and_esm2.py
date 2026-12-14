@@ -20,6 +20,7 @@ from e3nn_mlx import o3
 import diffdock_mlx.esm2.cache as esm2_cache_mod
 import diffdock_mlx.esm2.model as esm2_model_mod
 from diffdock_mlx.esm2 import (
+    DEFAULT_ESM2_MODEL_ID,
     DEFAULT_ESM2_VOCAB,
     ESM2Model,
     compute_or_load_esm2_chain_embeddings,
@@ -289,10 +290,10 @@ def test_esm2_long_chain_1200_rope_no_truncation(
     assert float(np.std(emb_long[1022:])) > 0.05
 
 
-def _write_tiny_hf_esm2_dir(target_dir: Path) -> Path:
+def _write_tiny_hf_esm2_dir(target_dir: Path, *, hidden: int = 8) -> Path:
     """Create a valid 1-layer synthetic HF-format ESM-2 directory for offline unit testing."""
     target_dir.mkdir(parents=True, exist_ok=True)
-    hidden, inter, heads = 8, 16, 2
+    inter, heads = hidden * 2, 2
     head_dim = hidden // heads
     (target_dir / "config.json").write_text(
         json.dumps(
@@ -388,6 +389,91 @@ def test_esm2_from_pretrained_local_dir_and_offline_download(
     assert len(calls) == 3
     assert all(c["local_dir"] == str(custom_dl / "esm2") for c in calls)
     assert all(c["local_files_only"] is True for c in calls)
+
+
+def test_esm2_from_pretrained_isolates_custom_model_id_and_revision(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Custom model_id and revision isolate under models/esm2 without clobbering default weights."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv(DOWNLOAD_DIR_ENV_VAR, raising=False)
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+
+    # Pre-populate default models/esm2 with hidden=8, and prepare a distinct hidden=16 source.
+    _write_tiny_hf_esm2_dir(tmp_path / "models" / "esm2", hidden=8)
+    custom_src = _write_tiny_hf_esm2_dir(tmp_path / "custom_esm2_src", hidden=16)
+
+    def _forbid_hf_download(**kwargs: Any) -> str:
+        raise AssertionError(f"hf_hub_download must not be called, got {kwargs}")
+
+    # Default model_id still reuses models/esm2 offline with 0 HF calls.
+    monkeypatch.setattr(esm2_model_mod, "hf_hub_download", _forbid_hf_download)
+    default_model = ESM2Model.from_pretrained()
+    assert default_model.config.hidden_size == 8
+
+    # Non-default model_id must NOT silently load models/esm2; it downloads into an isolated slug dir.
+    calls: list[dict[str, Any]] = []
+
+    def _fake_hf_download(**kwargs: Any) -> str:
+        calls.append(dict(kwargs))
+        dest_dir = Path(str(kwargs["local_dir"]))
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        filename = str(kwargs["filename"])
+        dest_file = dest_dir / filename
+        dest_file.write_bytes((custom_src / filename).read_bytes())
+        return str(dest_file)
+
+    monkeypatch.setattr(esm2_model_mod, "hf_hub_download", _fake_hf_download)
+    custom_id = "facebook/esm2_t30_150M_UR50D"
+    custom_model = ESM2Model.from_pretrained(custom_id)
+    assert custom_model.config.hidden_size == 16
+    assert len(calls) == 3
+    assert [c["filename"] for c in calls] == ["config.json", "vocab.txt", "model.safetensors"]
+    assert all(c["repo_id"] == custom_id for c in calls)
+    assert all(c["revision"] is None for c in calls)
+    assert all(c["local_dir"] == "models/esm2/facebook__esm2_t30_150M_UR50D" for c in calls)
+
+    # Once populated in the isolated directory, subsequent calls reuse it offline with 0 HF calls.
+    monkeypatch.setattr(esm2_model_mod, "hf_hub_download", _forbid_hf_download)
+    reused_custom = ESM2Model.from_pretrained(custom_id)
+    assert reused_custom.config.hidden_size == 16
+    reused_padded = ESM2Model.from_pretrained(f"  {custom_id}  ")
+    assert reused_padded.config.hidden_size == 16
+
+    # Explicit revision with local_dir=None isolates under rev__<slug> without clobbering models/esm2.
+    calls.clear()
+    monkeypatch.setattr(esm2_model_mod, "hf_hub_download", _fake_hf_download)
+    rev_model = ESM2Model.from_pretrained(revision="v1.0")
+    assert rev_model.config.hidden_size == 16
+    assert len(calls) == 3
+    assert all(c["repo_id"] == DEFAULT_ESM2_MODEL_ID for c in calls)
+    assert all(c["revision"] == "v1.0" for c in calls)
+    assert all(c["local_dir"] == "models/esm2/rev__v1.0" for c in calls)
+
+    # Custom model_id + revision nests rev__<slug> inside the model's isolated subdirectory.
+    calls.clear()
+    ESM2Model.from_pretrained(custom_id, revision="v1.0")
+    assert len(calls) == 3
+    assert all(c["repo_id"] == custom_id for c in calls)
+    assert all(c["revision"] == "v1.0" for c in calls)
+    assert all(
+        c["local_dir"] == "models/esm2/facebook__esm2_t30_150M_UR50D/rev__v1.0"
+        for c in calls
+    )
+
+    # Default models/esm2 was never overwritten by custom model_id or revision downloads.
+    monkeypatch.setattr(esm2_model_mod, "hf_hub_download", _forbid_hf_download)
+    still_default = ESM2Model.from_pretrained()
+    assert still_default.config.hidden_size == 8
+
+    # Empty/whitespace model_id (or revision) raises ValueError.
+    with pytest.raises(ValueError):
+        ESM2Model.from_pretrained("")
+    with pytest.raises(ValueError):
+        ESM2Model.from_pretrained("   ")
+    with pytest.raises(ValueError):
+        ESM2Model.from_pretrained(revision="   ")
 
 
 # ---------------------------------------------------------------------------
