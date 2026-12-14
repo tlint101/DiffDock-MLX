@@ -140,8 +140,10 @@ def randomize_position(
            (``std=0.01``).
          - Else if ``initial_noise_std_proportion >= 0``: Gaussian with
            ``std = sqrt(mean(sum(rec_pos**2, axis=1))) * initial_noise_std_proportion / 1.73``.
+         - Else (``initial_noise_std_proportion < 0``): Gaussian with
+           ``std = -initial_noise_std_proportion * tr_sigma_max``.
     - **Pocket DiffDock-Pocket / RLDiff (``pocket_mode=True``, ``pocket_center`` given,
-      ``receptor.is_pocket_cropped=True``, or ``initial_noise_std_proportion < 0``):**
+      or ``receptor.is_pocket_cropped=True``):**
       Matches ``DiffDock-Pocket/utils/sampling.py:16-61`` and ``RLDiff`` verbatim:
       1. If flexible and ``not no_torsion``, apply uniform torsion angles in ``[-pi, pi)``.
       2. Center ligand at origin, apply uniform random SO(3) rotation, shift to
@@ -157,8 +159,9 @@ def randomize_position(
         blind mode unless ``receptor`` is supplied; optional in pocket mode).
     :param tr_sigma_max: Maximum translational noise scale (``19.0`` blind, ``5.0`` pocket).
     :param initial_noise_std_proportion: Receptor-radius multiplier in blind mode
-        (default ``1.4601642460337794``); negative values activate pocket/sigma-scaled
-        prior with ``std_tr = -initial_noise_std_proportion * tr_sigma_max``.
+        (default ``1.4601642460337794``); negative values use sigma-scaled translation
+        noise ``std_tr = -initial_noise_std_proportion * tr_sigma_max`` (without
+        forcing pocket mode).
     :param no_torsion: Skip random torsion perturbations when ``True``.
     :param no_random: Skip random translation perturbation when ``True``.
     :param no_random_pocket: Skip pocket translation perturbation when ``True`` (retaining
@@ -186,7 +189,6 @@ def randomize_position(
         pocket_mode
         or pocket_center is not None
         or (receptor is not None and bool(getattr(receptor, "is_pocket_cropped", False)))
-        or float(initial_noise_std_proportion) < 0.0
     )
 
     rec: np.ndarray | None
@@ -232,7 +234,7 @@ def randomize_position(
         assert rec is not None
         if choose_residue:
             idx = int(gen.integers(0, rec.shape[0]))
-            tr_update = gen.normal(loc=rec[idx], scale=0.01, size=(1, 3))
+            tr_update = gen.normal(loc=rec[idx] - center_pocket, scale=0.01, size=(1, 3))
         elif initial_noise_std_proportion >= 0.0:
             std_rec = float(np.sqrt(np.mean(np.sum(rec ** 2, axis=1))))
             std_tr = std_rec * float(initial_noise_std_proportion) / 1.73
