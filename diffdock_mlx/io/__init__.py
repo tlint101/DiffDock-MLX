@@ -17,7 +17,6 @@ from diffdock_mlx.io.sdf import (
     load_batch_dataframe,
     pose_filter,
     validate_complex_name,
-    write_mol_with_coords,
     write_poses_sdf,
 )
 from diffdock_mlx.io.vina import VinaScore, score_poses_vinametal
@@ -39,6 +38,5 @@ __all__ = [
     "pose_filter",
     "score_poses_vinametal",
     "validate_complex_name",
-    "write_mol_with_coords",
     "write_poses_sdf",
 ]

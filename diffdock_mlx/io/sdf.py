@@ -462,29 +462,6 @@ def _build_mol_with_coords(
     return mol_copy
 
 
-def write_mol_with_coords(
-    mol: Chem.Mol,
-    coords: np.ndarray,
-    output_path: Path | str,
-    properties: Mapping[str, str] | None = None,
-) -> Path:
-    """Write a deep copy of ``mol`` with updated 3D atom coordinates ``(N, 3)`` to an ``.sdf`` file."""
-    out_path = Path(output_path)
-    mol_copy = _build_mol_with_coords(
-        mol,
-        coords,
-        target_label=str(out_path),
-        properties=properties,
-    )
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    writer = Chem.SDWriter(str(out_path))
-    try:
-        writer.write(mol_copy)
-    finally:
-        writer.close()
-    return out_path
-
-
 def build_uncentered_pose_mols(
     rdkit_mol: Chem.Mol,
     poses: Sequence[Any],
@@ -1165,6 +1142,5 @@ __all__ = [
     "load_batch_dataframe",
     "pose_filter",
     "validate_complex_name",
-    "write_mol_with_coords",
     "write_poses_sdf",
 ]

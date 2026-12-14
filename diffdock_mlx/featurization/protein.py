@@ -32,36 +32,6 @@ _PERIODIC_TABLE = GetPeriodicTable()
 _WATER_RESNAMES: frozenset[str] = frozenset({"HOH", "WAT"})
 
 # Exact verbatim amino-acid maps from `.ref/DiffDock/datasets/constants.py`.
-THREE_TO_ONE: dict[str, str] = {
-    "ALA": "A",
-    "ARG": "R",
-    "ASN": "N",
-    "ASP": "D",
-    "CYS": "C",
-    "GLN": "Q",
-    "GLU": "E",
-    "GLY": "G",
-    "HIS": "H",
-    "ILE": "I",
-    "LEU": "L",
-    "LYS": "K",
-    "MET": "M",
-    "MSE": "M",
-    "PHE": "F",
-    "PRO": "P",
-    "PYL": "O",
-    "SER": "S",
-    "SEC": "U",
-    "THR": "T",
-    "TRP": "W",
-    "TYR": "Y",
-    "VAL": "V",
-    "ASX": "B",
-    "GLX": "Z",
-    "XAA": "X",
-    "XLE": "J",
-}
-
 AA_NAME_TO_IDX: dict[str, int] = {
     "ALA": 0,
     "ARG": 1,
@@ -1305,7 +1275,6 @@ __all__ = [
     "POSSIBLE_ATOM_TYPE_3",
     "REC_ATOM_FEATURE_DIMS",
     "REC_RESIDUE_FEATURE_DIMS",
-    "THREE_TO_ONE",
     "ReceptorData",
     "crop_receptor_to_pocket",
     "extract_ref_ligand_xyz",

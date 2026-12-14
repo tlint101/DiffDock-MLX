@@ -1015,7 +1015,6 @@ class TensorProductConvLayer(nn.Module):
         reduce: str = "mean",
         edge_mask: mx.array | None = None,
         receiver_attr: mx.array | None = None,
-        edge_weight: float | mx.array = 1.0,
     ) -> mx.array:
         """
         Single edge-group forward pass (``edge_groups == 1``).
@@ -1029,7 +1028,6 @@ class TensorProductConvLayer(nn.Module):
         :param reduce: Scatter reduction (``"mean"`` or ``"sum"``).
         :param edge_mask: Optional binary float mask of shape ``(E,)`` for bucket padding.
         :param receiver_attr: Optional receiver node tensor for residual addition.
-        :param edge_weight: Optional scalar or per-edge multiplicative weight.
         :return: Updated receiver features of shape ``(out_nodes, out_size)``.
         :raises ValueError: If ``edge_groups != 1`` or ``reduce`` is unsupported.
         """
@@ -1044,7 +1042,7 @@ class TensorProductConvLayer(nn.Module):
                 out = self.batch_norm(out)
         else:
             assert isinstance(self.fc, nn.Sequential)
-            weights = self.fc(edge_attr) * edge_weight
+            weights = self.fc(edge_attr)
             msg = self.tp(sender_attr[edge_src], edge_sh, weights)
             if reduce == "mean":
                 out = scatter_mean(msg, edge_dst, dim_size=n_out, edge_mask=edge_mask)
@@ -1168,7 +1166,6 @@ class TensorProductConvLayer(nn.Module):
         reduce: str = "mean",
         edge_mask: mx.array | None = None,
         receiver_attr: mx.array | None = None,
-        edge_weight: float | mx.array = 1.0,
     ) -> mx.array:
         return self.forward_single(
             sender_attr,
@@ -1180,7 +1177,6 @@ class TensorProductConvLayer(nn.Module):
             reduce=reduce,
             edge_mask=edge_mask,
             receiver_attr=receiver_attr,
-            edge_weight=edge_weight,
         )
 
 
@@ -1284,7 +1280,6 @@ class OldTensorProductConvLayer(nn.Module):
         reduce: str = "mean",
         edge_mask: mx.array | None = None,
         receiver_attr: mx.array | None = None,
-        edge_weight: float | mx.array = 1.0,
     ) -> mx.array:
         """
         Run equivariant message passing over a single edge group.
@@ -1298,7 +1293,6 @@ class OldTensorProductConvLayer(nn.Module):
         :param reduce: Scatter reduction (``"mean"`` or ``"sum"``).
         :param edge_mask: Optional binary float mask of shape ``(E,)`` for bucket padding.
         :param receiver_attr: Optional receiver node tensor for residual addition.
-        :param edge_weight: Optional scalar or per-edge multiplicative weight.
         :return: Updated receiver features of shape ``(out_nodes, out_size)``.
         :raises ValueError: If ``reduce`` is not ``"mean"`` or ``"sum"``.
         """
@@ -1315,7 +1309,7 @@ class OldTensorProductConvLayer(nn.Module):
                 out = self.batch_norm(out)
             return out.astype(sender_attr.dtype)
 
-        weights = self.fc(edge_attr) * edge_weight
+        weights = self.fc(edge_attr)
         msg = self.tp(sender_attr[edge_src], edge_sh, weights)
         if reduce == "mean":
             out = scatter_mean(msg, edge_dst, dim_size=n_out, edge_mask=edge_mask)
