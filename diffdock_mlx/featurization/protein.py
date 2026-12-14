@@ -325,19 +325,10 @@ def _extract_atom_features_for_residue(
     for idx, present in enumerate(atom_present_mask):
         if not present:
             continue
-        if aa1 == "-" or aa1 not in AA_SHORT_TO_LONG:
+        if aa1 not in AA_SHORT_TO_LONG:
             rows.append(
                 [
                     safe_index(POSSIBLE_AMINO_ACIDS, "misc"),
-                    safe_index(atomic_num_list, "misc"),
-                    safe_index(POSSIBLE_ATOM_TYPE_2, "misc"),
-                    safe_index(POSSIBLE_ATOM_TYPE_3, "misc"),
-                ]
-            )
-        elif idx >= len(res_order):
-            rows.append(
-                [
-                    aa_feat_idx,
                     safe_index(atomic_num_list, "misc"),
                     safe_index(POSSIBLE_ATOM_TYPE_2, "misc"),
                     safe_index(POSSIBLE_ATOM_TYPE_3, "misc"),

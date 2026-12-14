@@ -976,7 +976,7 @@ def sample_poses(
                 step_inputs = prepare_all_atom_score_inputs_batch(
                     step_graphs=step_graphs,
                     ligand=ligand,
-                    esm_embeddings=esm_embeddings if resolved_full_rec_x is None else None,
+                    esm_embeddings=None,
                     t_tr=t_cur,
                     t_rot=t_cur,
                     t_tor=t_cur,
@@ -1019,9 +1019,7 @@ def sample_poses(
                     step_inputs_blind = prepare_score_inputs_from_graph(
                         step_graph=step_graphs_blind[0],
                         ligand=ligand,
-                        esm_embeddings=(
-                            esm_embeddings if resolved_full_rec_x is None else None
-                        ),
+                        esm_embeddings=None,
                         t_tr=t_cur,
                         t_rot=t_cur,
                         t_tor=t_cur,
@@ -1038,9 +1036,7 @@ def sample_poses(
                     step_inputs_blind = prepare_score_inputs_batch(
                         step_graphs=step_graphs_blind,
                         ligand=ligand,
-                        esm_embeddings=(
-                            esm_embeddings if resolved_full_rec_x is None else None
-                        ),
+                        esm_embeddings=None,
                         t_tr=t_cur,
                         t_rot=t_cur,
                         t_tor=t_cur,
