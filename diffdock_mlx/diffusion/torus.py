@@ -342,21 +342,6 @@ def score(
     return np.asarray(-sign * tables.score_table[s_idx, x_idx], dtype=np.float64)
 
 
-def sample(
-    sigma: float | np.ndarray,
-    rng: np.random.Generator | None = None,
-) -> np.ndarray:
-    """Sample from the wrapped normal ``WN(0, sigma^2)`` on ``[-pi, pi)``."""
-    sig_arr = np.asarray(sigma, dtype=np.float64)
-    z = (
-        rng.standard_normal(sig_arr.shape)
-        if rng is not None
-        else np.random.randn(*sig_arr.shape)
-    )
-    out = sig_arr * z
-    return (out + np.pi) % (2.0 * np.pi) - np.pi
-
-
 @overload
 def score_norm(sigma: mx.array, *, cache_dir: Path | str | None = None) -> mx.array: ...
 
@@ -555,7 +540,6 @@ __all__ = [
     "override_score_norm",
     "p",
     "rigid_transform_Kabsch_3D",
-    "sample",
     "score",
     "score_norm",
     "set_score_norm_override",
