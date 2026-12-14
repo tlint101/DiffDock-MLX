@@ -19,13 +19,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-try:
-    from diffdock_mlx.config import VALID_PB_MODES
-except ImportError:  # pragma: no cover - fallback before config.py exports VALID_PB_MODES
-    VALID_PB_MODES: tuple[str, ...] = ("dock", "dock_fast", "redock", "redock_fast")
+from diffdock_mlx.config import REDOCK_PB_MODES, VALID_PB_MODES
 
-_VALID_PB_MODES: frozenset[str] = frozenset(VALID_PB_MODES)
-_REDOCK_PB_MODES: frozenset[str] = frozenset({"redock", "redock_fast"})
 logger = logging.getLogger(__name__)
 
 
@@ -179,11 +174,11 @@ def evaluate_poses_posebusters(
     :raises RuntimeError: If ``posebusters`` or ``pandas`` is not installed.
     """
     eff_mode = str(mode).strip().lower()
-    if eff_mode not in _VALID_PB_MODES:
+    if eff_mode not in VALID_PB_MODES:
         raise ValueError(
             f"Unsupported PoseBusters mode {mode!r}; expected one of {VALID_PB_MODES}."
         )
-    needs_true = eff_mode in _REDOCK_PB_MODES
+    needs_true = eff_mode in REDOCK_PB_MODES
     if needs_true and true_ligand is None:
         raise ValueError(
             f"PoseBusters mode {eff_mode!r} requires a 3D reference ligand file "
@@ -267,7 +262,6 @@ def evaluate_poses_posebusters(
 
 
 __all__ = [
-    "VALID_PB_MODES",
     "PoseBustersResult",
     "evaluate_poses_posebusters",
     "load_receptor_mol",

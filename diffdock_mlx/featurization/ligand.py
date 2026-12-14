@@ -20,6 +20,8 @@ from rdkit import Chem, RDLogger
 from rdkit.Chem import AllChem
 from rdkit.Chem.rdchem import BondType as BT
 
+from diffdock_mlx.config import SUPPORTED_LIGAND_SUFFIXES
+
 # Suppress noisy RDKit C++ diagnostics during sanitization/embedding while still
 # surfacing explicit Python exceptions on failures.
 RDLogger.DisableLog("rdApp.*")
@@ -80,8 +82,6 @@ LIG_FEATURE_DIMS: tuple[list[int], int] = (
     ],
     0,
 )
-
-_SUPPORTED_LIGAND_SUFFIXES = (".mol2", ".sdf", ".pdbqt", ".pdb")
 
 
 @dataclass
@@ -473,7 +473,7 @@ def _load_input_mol(ligand_description: str | Path) -> Chem.Mol:
         return mol
 
     # Otherwise attempt file reading to emit a helpful path/format error.
-    if desc.lower().endswith(_SUPPORTED_LIGAND_SUFFIXES) or "/" in desc or "\\" in desc:
+    if desc.lower().endswith(SUPPORTED_LIGAND_SUFFIXES) or "/" in desc or "\\" in desc:
         return read_molecule(candidate, sanitize=True, remove_hs=False)
 
     raise ValueError(f"RDKit could not parse ligand as SMILES or file path: {desc!r}")

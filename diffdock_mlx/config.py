@@ -35,7 +35,11 @@ VALID_VINA_SCORING_FUNCTIONS: tuple[str, ...] = (
 
 # Supported PoseBusters validation modes and filtering policies
 VALID_PB_MODES: tuple[str, ...] = ("dock", "dock_fast", "redock", "redock_fast")
+REDOCK_PB_MODES: frozenset[str] = frozenset({"redock", "redock_fast"})
 VALID_PB_FILTERS: tuple[str, ...] = ("none", "rank", "drop")
+
+# Supported 3D ligand structure file suffixes (shared by CLI and ligand featurization)
+SUPPORTED_LIGAND_SUFFIXES: tuple[str, ...] = (".mol2", ".sdf", ".pdbqt", ".pdb")
 
 # Pocket-mode diffusion defaults applied in load_inference_config ONLY when type == "pocket"
 # and not explicitly overridden by user YAML or CLI flags (RLDiff 20/20 steps, no temp scaling).
@@ -895,6 +899,8 @@ def load_model_config(
 
 __all__ = [
     "POCKET_DEFAULT_INFERENCE_ARGS",
+    "REDOCK_PB_MODES",
+    "SUPPORTED_LIGAND_SUFFIXES",
     "VALID_DOCKING_TYPES",
     "VALID_PB_FILTERS",
     "VALID_PB_MODES",

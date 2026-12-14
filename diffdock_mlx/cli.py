@@ -14,6 +14,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from diffdock_mlx.config import (
+    REDOCK_PB_MODES,
+    SUPPORTED_LIGAND_SUFFIXES,
     VALID_DOCKING_TYPES,
     VALID_PB_FILTERS,
     VALID_PB_MODES,
@@ -30,8 +32,6 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_LIGAND_FILE_SUFFIXES: frozenset[str] = frozenset({".sdf", ".mol2", ".pdb", ".pdbqt"})
-_REDOCK_PB_MODES: frozenset[str] = frozenset({"redock", "redock_fast"})
 _UNSET: Any = object()
 
 
@@ -519,7 +519,7 @@ def _dock_complex_detailed(
     # Fail fast if redock/redock_fast is requested without an existing 3D reference ligand file
     redock_true_ligand: Path | None = (
         _resolve_redock_ligand_file(ligand_input)
-        if (eff_cfg.posebusters and eff_cfg.pb_mode in _REDOCK_PB_MODES)
+        if (eff_cfg.posebusters and eff_cfg.pb_mode in REDOCK_PB_MODES)
         else None
     )
 
@@ -817,7 +817,7 @@ def _default_single_complex_name(cfg: InferenceConfig) -> str:
         return cfg.complex_name
     assert cfg.ligand is not None and cfg.protein_path is not None
     lig_path = Path(cfg.ligand)
-    if lig_path.suffix.lower() in _LIGAND_FILE_SUFFIXES:
+    if lig_path.suffix.lower() in SUPPORTED_LIGAND_SUFFIXES:
         return lig_path.stem
     return Path(cfg.protein_path).stem
 
