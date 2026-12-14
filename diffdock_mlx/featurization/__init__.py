@@ -39,10 +39,7 @@ from diffdock_mlx.featurization.ligand import (
     safe_index,
 )
 from diffdock_mlx.featurization.protein import (
-    AA_IDX_TO_SHORT,
     AA_LONG_TO_SHORT,
-    AA_NAME_TO_IDX,
-    AA_SHORT_TO_IDX,
     AA_SHORT_TO_LONG,
     ATOM_ORDER,
     POSSIBLE_AMINO_ACIDS,
@@ -58,10 +55,7 @@ from diffdock_mlx.featurization.protein import (
 )
 
 __all__ = [
-    "AA_IDX_TO_SHORT",
     "AA_LONG_TO_SHORT",
-    "AA_NAME_TO_IDX",
-    "AA_SHORT_TO_IDX",
     "AA_SHORT_TO_LONG",
     "ALLOWABLE_FEATURES",
     "ATOM_ORDER",

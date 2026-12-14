@@ -32,30 +32,6 @@ _PERIODIC_TABLE = GetPeriodicTable()
 _WATER_RESNAMES: frozenset[str] = frozenset({"HOH", "WAT"})
 
 # Exact verbatim amino-acid maps from `.ref/DiffDock/datasets/constants.py`.
-AA_NAME_TO_IDX: dict[str, int] = {
-    "ALA": 0,
-    "ARG": 1,
-    "ASN": 2,
-    "ASP": 3,
-    "CYS": 4,
-    "GLU": 5,
-    "GLN": 6,
-    "GLY": 7,
-    "HIS": 8,
-    "ILE": 9,
-    "LEU": 10,
-    "LYS": 11,
-    "MET": 12,
-    "PHE": 13,
-    "PRO": 14,
-    "SER": 15,
-    "THR": 16,
-    "TRP": 17,
-    "TYR": 18,
-    "VAL": 19,
-    "MSE": 12,
-}
-
 AA_SHORT_TO_LONG: dict[str, str] = {
     "C": "CYS",
     "D": "ASP",
@@ -79,12 +55,6 @@ AA_SHORT_TO_LONG: dict[str, str] = {
     "M": "MET",
 }
 
-AA_SHORT_TO_IDX: dict[str, int] = {
-    aa_short: AA_NAME_TO_IDX[aa_long] for aa_short, aa_long in AA_SHORT_TO_LONG.items()
-}
-AA_IDX_TO_SHORT: dict[int, str] = {
-    aa_idx: aa_short for aa_short, aa_idx in AA_SHORT_TO_IDX.items()
-}
 AA_LONG_TO_SHORT: dict[str, str] = {
     aa_long: aa_short for aa_short, aa_long in AA_SHORT_TO_LONG.items()
 }
@@ -620,7 +590,7 @@ def parse_receptor_pdb(
             residue_chain_ids.append(c_idx)
 
             # Match upstream `datasets/parse_chi.py:get_onehot_sequence` -> unknown -> 'G' (7).
-            esm_aa = AA_IDX_TO_SHORT[AA_SHORT_TO_IDX.get(aa1, 7)]
+            esm_aa = aa1 if aa1 in AA_SHORT_TO_LONG else "G"
             esm_chars_by_chain[c_idx].append(esm_aa)
 
             # Match upstream `datasets/process_mols.py:194-196`.
@@ -1264,10 +1234,7 @@ def crop_receptor_to_pocket(
 
 
 __all__ = [
-    "AA_IDX_TO_SHORT",
     "AA_LONG_TO_SHORT",
-    "AA_NAME_TO_IDX",
-    "AA_SHORT_TO_IDX",
     "AA_SHORT_TO_LONG",
     "ATOM_ORDER",
     "POSSIBLE_AMINO_ACIDS",
