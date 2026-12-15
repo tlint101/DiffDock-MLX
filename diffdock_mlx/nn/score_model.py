@@ -132,6 +132,7 @@ def prepare_score_inputs(
     lr_edge_index: np.ndarray,
     tor_bonds: np.ndarray,
     tor_edge_index: np.ndarray,
+    tor_bond_pos: np.ndarray | None = None,
     t_tr: float,
     t_rot: float,
     t_tor: float,
@@ -164,6 +165,8 @@ def prepare_score_inputs(
     :param lr_edge_index: Cross-molecular ``[lig_dst, rec_src]`` edge indices ``(2, E_lr)``.
     :param tor_bonds: Rotatable bond atom pairs ``(2, K)``.
     :param tor_edge_index: Torsion readout ``[bond_dst, lig_src]`` edge indices ``(2, E_tor)``.
+    :param tor_bond_pos: Optional precomputed rotatable-bond midpoint coordinates ``(K, 3)``;
+        computed from ``lig_pos`` and ``tor_bonds`` when ``None``.
     :param t_tr: Translation diffusion time in ``[0, 1]``.
     :param t_rot: Rotation diffusion time in ``[0, 1]``.
     :param t_tor: Torsion diffusion time in ``[0, 1]``.
@@ -178,7 +181,8 @@ def prepare_score_inputs(
     :param num_graphs: Number of disjoint poses packed in the super-graph.
     :param lig_batch: Optional ``(N_lig,)`` int32 pose-index mapping when ``num_graphs > 1``.
     :return: Populated ``ScoreModelInputs`` ready for ``DiffDockScoreModel``.
-    :raises ValueError: If ``num_graphs <= 0`` or ``rec_x`` is missing when cache is inactive.
+    :raises ValueError: If ``num_graphs <= 0``, ``rec_x`` is missing when cache is inactive,
+        or ``tor_bond_pos`` has an invalid shape.
     """
     n_graphs = int(num_graphs)
     if n_graphs <= 0:
@@ -257,7 +261,15 @@ def prepare_score_inputs(
     )
 
     if tor_b.shape[1] > 0:
-        bond_pos = (0.5 * (lig_pos_np[tor_b[0]] + lig_pos_np[tor_b[1]])).astype(np.float32)
+        if tor_bond_pos is not None:
+            bond_pos = np.asarray(tor_bond_pos, dtype=np.float32)
+            expected_shape = (int(tor_b.shape[1]), 3)
+            if bond_pos.shape != expected_shape:
+                raise ValueError(
+                    f"tor_bond_pos must have shape {expected_shape}, got {bond_pos.shape}"
+                )
+        else:
+            bond_pos = (0.5 * (lig_pos_np[tor_b[0]] + lig_pos_np[tor_b[1]])).astype(np.float32)
         tor_edges: PaddedEdges | None = pad_diffdock_edges(
             tor_ei,
             pos_receiver=bond_pos,
@@ -372,6 +384,7 @@ def prepare_score_inputs_from_graph(
         lr_edge_index=step_graph.lr_edge_index,
         tor_bonds=step_graph.tor_bonds,
         tor_edge_index=step_graph.tor_edge_index,
+        tor_bond_pos=step_graph.tor_bond_pos,
         t_tr=t_tr,
         t_rot=t_rot,
         t_tor=t_tor,
@@ -421,8 +434,8 @@ def prepare_score_inputs_batch(
     :param full_rec_x: Optional pre-concatenated ``[residue_features, esm_embeddings]`` array.
     :param bucket_pad: When ``True``, pad batched edge arrays once to fixed buckets.
     :return: Batched ``ScoreModelInputs`` with ``num_graphs = len(step_graphs)``.
-    :raises ValueError: If ``step_graphs`` is empty, atom/torsion counts differ across poses,
-        or receptor features are missing when ``rec_cache`` is inactive.
+    :raises ValueError: If ``step_graphs`` is empty, atom/torsion counts or ``tor_bond_pos``
+        shapes differ across poses, or receptor features are missing when ``rec_cache`` is inactive.
     """
     num_graphs = len(step_graphs)
     if num_graphs == 0:
@@ -464,7 +477,9 @@ def prepare_score_inputs_batch(
     rec_ei_parts: list[np.ndarray] = []
     lr_ei_parts: list[np.ndarray] = []
     tor_b_parts: list[np.ndarray] = []
+    tor_bond_pos_parts: list[np.ndarray] = []
     tor_ei_parts: list[np.ndarray] = []
+    has_tor_bond_pos = True
 
     esm_np = np.asarray(esm_embeddings, dtype=np.float32) if esm_embeddings is not None else None
     rec_off = 0
@@ -518,6 +533,18 @@ def prepare_score_inputs_batch(
             tor_off = b * k_rot
             tor_b_g = np.asarray(g.tor_bonds, dtype=np.int32).reshape(2, -1)
             tor_b_parts.append(tor_b_g + lig_off)
+            if has_tor_bond_pos:
+                g_tor_bond_pos = getattr(g, "tor_bond_pos", None)
+                if g_tor_bond_pos is None:
+                    has_tor_bond_pos = False
+                else:
+                    g_tor_bond_pos_np = np.asarray(g_tor_bond_pos, dtype=np.float32)
+                    if g_tor_bond_pos_np.shape != (k_rot, 3):
+                        raise ValueError(
+                            f"Expected tor_bond_pos of shape ({k_rot}, 3) for pose {b}, "
+                            f"got {g_tor_bond_pos_np.shape}"
+                        )
+                    tor_bond_pos_parts.append(g_tor_bond_pos_np)
             tor_ei_g = np.asarray(g.tor_edge_index, dtype=np.int64).reshape(2, -1)
             tor_ei_parts.append(
                 np.stack([tor_ei_g[0] + tor_off, tor_ei_g[1] + lig_off], axis=0)
@@ -539,9 +566,13 @@ def prepare_score_inputs_batch(
 
     if k_rot > 0:
         tor_bonds_all = np.concatenate(tor_b_parts, axis=1)
+        tor_bond_pos_all: np.ndarray | None = (
+            np.concatenate(tor_bond_pos_parts, axis=0) if has_tor_bond_pos else None
+        )
         tor_ei_all = np.concatenate(tor_ei_parts, axis=1)
     else:
         tor_bonds_all = np.zeros((2, 0), dtype=np.int32)
+        tor_bond_pos_all = None
         tor_ei_all = np.zeros((2, 0), dtype=np.int64)
 
     lig_batch = mx.array(np.repeat(np.arange(num_graphs, dtype=np.int32), n_lig_single))
@@ -556,6 +587,7 @@ def prepare_score_inputs_batch(
         lr_edge_index=np.concatenate(lr_ei_parts, axis=1),
         tor_bonds=tor_bonds_all,
         tor_edge_index=tor_ei_all,
+        tor_bond_pos=tor_bond_pos_all,
         t_tr=t_tr,
         t_rot=t_rot,
         t_tor=t_tor,
