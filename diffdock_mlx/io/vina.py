@@ -185,7 +185,7 @@ def _prep_pose_ligand_model(
         x, y, z = coords[atom_idx]
         conf.SetAtomPosition(atom_idx, Point3D(float(x), float(y), float(z)))
 
-    if not any(atom.GetAtomicNum() == 1 for atom in mol_pose.GetAtoms()):
+    if any(atom.GetTotalNumHs(includeNeighbors=False) > 0 for atom in mol_pose.GetAtoms()):
         mol_pose = Chem.AddHs(mol_pose, addCoords=True)
 
     preparator = meeko_mod.MoleculePreparation(rigid_macrocycles=True)
