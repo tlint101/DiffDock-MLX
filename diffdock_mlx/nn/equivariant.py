@@ -21,7 +21,8 @@ Provides:
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any
 
 import mlx.core as mx
 from e3nn_mlx import o3
@@ -517,6 +518,52 @@ class OldAtomEncoder(nn.Module):
                 mx.concatenate([x_embedding, x[:, -self.lm_embedding_dim :]], axis=1)
             )
         return x_embedding
+
+
+_LM_EMBEDDING_KEYS: tuple[str, ...] = (
+    "esm_embeddings_path",
+    "esm_embeddings_model",
+    "pdbbind_esm_embeddings_path",
+    "moad_esm_embeddings_path",
+    "pdbsidechain_esm_embeddings_path",
+)
+
+
+def resolve_lm_config(params: Mapping[str, Any]) -> tuple[str | None, int]:
+    """
+    Resolve language-model embedding mode and width from ``model_parameters.yml``.
+
+    Unifies LM-embedding resolution across :class:`DiffDockScoreModel`,
+    :class:`DiffDockAllAtomScoreModel`, and :class:`DiffDockConfidenceModel`,
+    handling ``no_aminoacid_identities``, explicit ``lm_embedding_type=False``,
+    raw ``esm_embeddings_model`` passthrough from :meth:`ModelConfig.from_dict`,
+    and explicit ``lm_embedding_dim`` overrides.
+
+    :param params: Mapping or ``ModelConfig`` loaded from ``model_parameters.yml``.
+    :return: Pair ``(lm_embedding_type, lm_embedding_dim)``.
+    """
+    if bool(params.get("no_aminoacid_identities", False)):
+        return None, 0
+
+    explicit = params.get("lm_embedding_type")
+    if explicit is False:
+        return None, 0
+
+    lm_type: str | None
+    if explicit is not None:
+        lm_type = str(explicit)
+        if lm_type not in ("esm", "precomputed") and params.get("esm_embeddings_model") == lm_type:
+            lm_type = "esm"
+    else:
+        lm_type = "esm" if any(params.get(k) is not None for k in _LM_EMBEDDING_KEYS) else None
+
+    if params.get("lm_embedding_dim") is not None:
+        explicit_dim = int(params["lm_embedding_dim"])
+        lm_dim = explicit_dim if (lm_type is not None or explicit_dim > 0) else 0
+    else:
+        lm_dim = 1280 if lm_type is not None else 0
+
+    return lm_type, lm_dim
 
 
 def get_irrep_seq(
@@ -1291,6 +1338,7 @@ __all__ = [
     "get_timestep_embedding",
     "make_fc_block",
     "make_fully_connected_tp",
+    "resolve_lm_config",
     "scatter_mean",
     "scatter_sum",
     "sinusoidal_embedding",

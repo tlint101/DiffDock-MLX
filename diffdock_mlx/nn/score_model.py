@@ -28,6 +28,7 @@ from diffdock_mlx.nn.equivariant import (
     TensorProductConvLayer,
     get_irrep_seq,
     get_timestep_embedding,
+    resolve_lm_config,
     scatter_mean,
     unsimplified_full_tp_irreps,
 )
@@ -76,26 +77,6 @@ class ScoreModelInputs:
     rec_cache: ReceptorEmbeddingCache | None = None
     num_graphs: int = 1
     lig_batch: mx.array | None = None
-
-
-def _resolve_lm_embedding_dim(params: Mapping[str, Any]) -> int:
-    if bool(params.get("no_aminoacid_identities", False)):
-        return 0
-    if params.get("lm_embedding_dim") is not None:
-        return int(params["lm_embedding_dim"])
-    lm_type = params.get("lm_embedding_type")
-    if lm_type in ("precomputed", "esm"):
-        return 1280
-    for key in (
-        "esm_embeddings_path",
-        "pdbbind_esm_embeddings_path",
-        "moad_esm_embeddings_path",
-        "pdbsidechain_esm_embeddings_path",
-        "esm_embeddings_model",
-    ):
-        if params.get(key) is not None:
-            return 1280
-    return 0
 
 
 def _resolve_score_norms(
@@ -920,6 +901,8 @@ class DiffDockScoreModel(nn.Module):
                     f"{unsupported_flag}=True is not supported by DiffDockScoreModel"
                 )
 
+        _, lm_dim = resolve_lm_config(params)
+
         return cls(
             ns=int(params["ns"]),
             nv=int(params["nv"]),
@@ -937,7 +920,7 @@ class DiffDockScoreModel(nn.Module):
             center_max_distance=float(params.get("center_max_distance", 30.0)),
             embedding_type=str(params.get("embedding_type", "sinusoidal")),
             embedding_scale=float(params.get("embedding_scale", 1000.0)),
-            lm_embedding_dim=_resolve_lm_embedding_dim(params),
+            lm_embedding_dim=lm_dim,
             no_torsion=bool(params.get("no_torsion", False)),
             scale_by_sigma=bool(params.get("scale_by_sigma", True)),
             norm_by_sigma=bool(params.get("norm_by_sigma", False)),

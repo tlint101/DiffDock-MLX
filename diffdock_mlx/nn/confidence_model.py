@@ -39,6 +39,7 @@ from diffdock_mlx.nn.equivariant import (
     _pad_right,
     get_irrep_seq,
     get_timestep_embedding,
+    resolve_lm_config,
     scatter_mean,
 )
 
@@ -63,24 +64,6 @@ class ConfidenceModelInputs:
     t_tor: float = 0.0
     num_graphs: int = 1
     lig_batch: mx.array | None = None
-
-
-def _resolve_conf_lm_type(params: Mapping[str, Any]) -> str | None:
-    if bool(params.get("no_aminoacid_identities", False)):
-        return None
-    explicit = params.get("lm_embedding_type")
-    if explicit is not None and explicit is not False:
-        return str(explicit)
-    if params.get("esm_embeddings_path") is not None:
-        return "esm"
-    for key in (
-        "pdbbind_esm_embeddings_path",
-        "moad_esm_embeddings_path",
-        "pdbsidechain_esm_embeddings_path",
-    ):
-        if params.get(key) is not None:
-            return "esm"
-    return None
 
 
 def _resolve_num_confidence_outputs(params: Mapping[str, Any]) -> int:
@@ -525,7 +508,12 @@ class DiffDockConfidenceModel(nn.Module):
         self.cross_max_distance = float(cross_max_distance)
         self.embedding_type = str(embedding_type)
         self.embedding_scale = float(embedding_scale)
-        self.lm_embedding_type = lm_embedding_type
+        self.no_aminoacid_identities = bool(no_aminoacid_identities)
+        self.lm_embedding_type = (
+            None
+            if (self.no_aminoacid_identities or lm_embedding_type is False)
+            else lm_embedding_type
+        )
         self.lm_embedding_dim = (
             int(lm_embedding_dim) if self.lm_embedding_type is not None else 0
         )
@@ -537,7 +525,6 @@ class DiffDockConfidenceModel(nn.Module):
         self.confidence_no_batchnorm = bool(confidence_no_batchnorm)
         self.num_confidence_outputs = int(num_confidence_outputs)
         self.affinity_prediction = bool(affinity_prediction)
-        self.no_aminoacid_identities = bool(no_aminoacid_identities)
         self.flexible_sidechains = bool(flexible_sidechains)
         self.faster = (
             (self.sh_lmax == 1 and not self.use_second_order_repr)
@@ -564,7 +551,7 @@ class DiffDockConfidenceModel(nn.Module):
                 feature_dims=REC_RESIDUE_FEATURE_DIMS,
                 sigma_embed_dim=self.sigma_embed_dim,
                 lm_embedding_type=self.lm_embedding_type,
-                lm_embedding_dim=self.lm_embedding_dim if self.lm_embedding_dim > 0 else 1280,
+                lm_embedding_dim=self.lm_embedding_dim,
             )
             self.atom_node_embedding: nn.Module = OldAtomEncoder(
                 emb_dim=self.ns,
@@ -708,11 +695,7 @@ class DiffDockConfidenceModel(nn.Module):
             if params.get("rec_distance_expansion_max") is not None
             else params.get("rec_max_radius", 30.0)
         )
-        lm_dim = (
-            int(params["lm_embedding_dim"])
-            if params.get("lm_embedding_dim") is not None
-            else 1280
-        )
+        lm_type, lm_dim = resolve_lm_config(params)
         return cls(
             ns=int(params["ns"]),
             nv=int(params["nv"]),
@@ -727,7 +710,7 @@ class DiffDockConfidenceModel(nn.Module):
             cross_max_distance=float(params.get("cross_max_distance", 80.0)),
             embedding_type=str(params.get("embedding_type", "sinusoidal")),
             embedding_scale=float(params.get("embedding_scale", 10000.0)),
-            lm_embedding_type=_resolve_conf_lm_type(params),
+            lm_embedding_type=lm_type,
             lm_embedding_dim=lm_dim,
             use_old_atom_encoder=use_old_atom_encoder,
             use_second_order_repr=bool(params.get("use_second_order_repr", False)),

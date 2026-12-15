@@ -38,6 +38,7 @@ from diffdock_mlx.nn.equivariant import (
     _pad_right,
     get_irrep_seq,
     get_timestep_embedding,
+    resolve_lm_config,
     scatter_mean,
     unsimplified_full_tp_irreps,
 )
@@ -96,34 +97,6 @@ class AllAtomScoreModelInputs:
     torus_score_norm: float
     num_graphs: int = 1
     lig_batch: mx.array | None = None
-
-
-def _resolve_lm_type(params: Mapping[str, Any]) -> str | None:
-    """Resolve upstream language-model embedding type from ``model_parameters.yml``."""
-    if bool(params.get("no_aminoacid_identities", False)):
-        return None
-    explicit = params.get("lm_embedding_type")
-    if explicit is not None and explicit is not False:
-        return str(explicit)
-    for key in (
-        "esm_embeddings_path",
-        "esm_embeddings_model",
-        "pdbbind_esm_embeddings_path",
-        "moad_esm_embeddings_path",
-        "pdbsidechain_esm_embeddings_path",
-    ):
-        if params.get(key) is not None:
-            return "esm"
-    return None
-
-
-def _resolve_lm_dim(params: Mapping[str, Any], lm_type: str | None) -> int:
-    """Resolve language-model embedding width (default ``1280`` for ESM-2 650M)."""
-    if lm_type is None or bool(params.get("no_aminoacid_identities", False)):
-        return 0
-    if params.get("lm_embedding_dim") is not None:
-        return int(params["lm_embedding_dim"])
-    return 1280
 
 
 def _parse_score_norm_override(
@@ -875,7 +848,7 @@ class DiffDockAllAtomScoreModel(nn.Module):
                 feature_dims=REC_RESIDUE_FEATURE_DIMS,
                 sigma_embed_dim=self.sigma_embed_dim,
                 lm_embedding_type=self.lm_embedding_type,
-                lm_embedding_dim=self.lm_embedding_dim if self.lm_embedding_dim > 0 else 1280,
+                lm_embedding_dim=self.lm_embedding_dim,
             )
             self.atom_node_embedding: nn.Module = OldAtomEncoder(
                 emb_dim=self.ns,
@@ -1119,8 +1092,7 @@ class DiffDockAllAtomScoreModel(nn.Module):
 
         raw_use_old = params.get("use_old_atom_encoder")
         use_old_atom_encoder = True if raw_use_old is None else bool(raw_use_old)
-        lm_type = _resolve_lm_type(params)
-        lm_dim = _resolve_lm_dim(params, lm_type)
+        lm_type, lm_dim = resolve_lm_config(params)
         rec_max_radius = float(
             params["rec_distance_expansion_max"]
             if params.get("rec_distance_expansion_max") is not None
