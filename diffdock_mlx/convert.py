@@ -16,6 +16,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 from collections.abc import Mapping
 from enum import Enum
 from pathlib import Path
@@ -453,6 +454,7 @@ def convert_single_checkpoint(
     :param verify_mlx: If ``True``, instantiate and strict-load the converted weights in MLX.
     :return: Tuple ``(safetensors_path, manifest_dict)``.
     :raises FileNotFoundError: If ``pt_path`` or ``params_yml`` does not exist.
+    :raises NotADirectoryError: If ``out_dir`` exists and is not a directory.
     :raises ValueError: If the model configuration uses unsupported upstream flags.
     """
     torch = _require_torch()
@@ -464,6 +466,8 @@ def convert_single_checkpoint(
         raise FileNotFoundError(f"Checkpoint file not found: {pt_file}")
     if not cfg_file.is_file():
         raise FileNotFoundError(f"Model config file not found: {cfg_file}")
+    if dst_dir.exists() and not dst_dir.is_dir():
+        raise NotADirectoryError(f"Output path exists and is not a directory: {dst_dir}")
 
     raw_params = load_model_config(cfg_file, allow_unsafe_yaml=allow_unsafe_pickle)
     sanitized_raw = sanitize_yaml_data(raw_params.raw)
@@ -488,51 +492,62 @@ def convert_single_checkpoint(
     strip_sidechain = resolved_role == "score" and is_all_atoms
     mlx_arrays = remap_state_dict(pt_state, strip_sidechain=strip_sidechain)
 
-    dst_dir.mkdir(parents=True, exist_ok=True)
-    st_path = dst_dir / "model.safetensors"
-    save_file(mlx_arrays, str(st_path))
+    stage_parent = dst_dir if dst_dir.is_dir() else dst_dir.resolve().parent
+    stage_parent.mkdir(parents=True, exist_ok=True)
 
-    dst_cfg = dst_dir / "model_parameters.yml"
-    verified_params = _write_sanitized_model_config(sanitized_raw, dst_cfg)
+    with tempfile.TemporaryDirectory(prefix=".convert_tmp_", dir=str(stage_parent)) as tmp_dir:
+        stage_dir = Path(tmp_dir)
+        staged_st = stage_dir / "model.safetensors"
+        save_file(mlx_arrays, str(staged_st))
 
-    if verify_mlx:
-        import mlx.core as mx
+        staged_cfg = stage_dir / "model_parameters.yml"
+        verified_params = _write_sanitized_model_config(sanitized_raw, staged_cfg)
 
-        mlx_model_cls: type[Any]
-        if resolved_role == "score":
-            if is_all_atoms:
-                from diffdock_mlx.nn.pocket_score_model import DiffDockAllAtomScoreModel
+        if verify_mlx:
+            import mlx.core as mx
 
-                mlx_model_cls = DiffDockAllAtomScoreModel
+            mlx_model_cls: type[Any]
+            if resolved_role == "score":
+                if is_all_atoms:
+                    from diffdock_mlx.nn.pocket_score_model import DiffDockAllAtomScoreModel
+
+                    mlx_model_cls = DiffDockAllAtomScoreModel
+                else:
+                    from diffdock_mlx.nn.score_model import DiffDockScoreModel
+
+                    mlx_model_cls = DiffDockScoreModel
             else:
-                from diffdock_mlx.nn.score_model import DiffDockScoreModel
+                from diffdock_mlx.nn.confidence_model import DiffDockConfidenceModel
 
-                mlx_model_cls = DiffDockScoreModel
-        else:
-            from diffdock_mlx.nn.confidence_model import DiffDockConfidenceModel
+                mlx_model_cls = DiffDockConfidenceModel
 
-            mlx_model_cls = DiffDockConfidenceModel
+            model = mlx_model_cls.from_config(verified_params)
+            loaded = mx.load(str(staged_st))
+            if not isinstance(loaded, dict):
+                raise TypeError(
+                    f"Unexpected mx.load result type: {loaded.__class__.__name__}"
+                )
+            model.load_weights(list(loaded.items()), strict=True)
+            model.eval()
 
-        model = mlx_model_cls.from_config(verified_params)
-        loaded = mx.load(str(st_path))
-        if not isinstance(loaded, dict):
-            raise TypeError(
-                f"Unexpected mx.load result type: {loaded.__class__.__name__}"
-            )
-        model.load_weights(list(loaded.items()), strict=True)
-        model.eval()
+        meta: dict[str, Any] = {
+            "source_ckpt": pt_file.name,
+            "model_class": model_class_name,
+            "role": resolved_role,
+            "num_tensors": len(mlx_arrays),
+            "num_params": int(sum(arr.size for arr in mlx_arrays.values())),
+            "dtype": "float32",
+            "sha256": sha256_file(staged_st),
+        }
+        (stage_dir / "manifest.json").write_text(
+            json.dumps(meta, indent=2) + "\n", encoding="utf-8"
+        )
 
-    meta: dict[str, Any] = {
-        "source_ckpt": pt_file.name,
-        "model_class": model_class_name,
-        "role": resolved_role,
-        "num_tensors": len(mlx_arrays),
-        "num_params": int(sum(arr.size for arr in mlx_arrays.values())),
-        "dtype": "float32",
-        "sha256": sha256_file(st_path),
-    }
-    (dst_dir / "manifest.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
-    return st_path, meta
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        for name in ("model.safetensors", "model_parameters.yml", "manifest.json"):
+            os.replace(stage_dir / name, dst_dir / name)
+
+    return dst_dir / "model.safetensors", meta
 
 
 def _find_checkpoint(model_dir: Path, explicit_name: str | None, candidates: tuple[str, ...]) -> Path:
