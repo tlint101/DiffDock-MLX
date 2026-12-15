@@ -132,15 +132,33 @@ def _normalize_optional_path(raw: Any, legacy_defaults: frozenset[str]) -> Path 
     return p
 
 
-def _get_docking_type(cfg: Any) -> str:
-    """Resolve normalized docking type (``"blind"`` or ``"pocket"``) from ``cfg``."""
-    raw = _cfg_get(cfg, "type", "blind")
-    docking_type = str(raw if raw is not None else "blind").strip().lower() or "blind"
-    if docking_type not in ("blind", "pocket"):
+def _normalize_docking_type(docking_type: str | None) -> str | None:
+    """
+    Normalize an optional docking type override to ``"blind"``, ``"pocket"``, or ``None``.
+
+    ``None`` and empty/whitespace-only strings return ``None`` (no override).
+
+    :param docking_type: Optional docking mode string.
+    :return: Normalized ``"blind"`` / ``"pocket"`` string, or ``None`` if unset/blank.
+    :raises ValueError: If ``docking_type`` is non-empty and neither ``"blind"`` nor ``"pocket"``.
+    """
+    if docking_type is None:
+        return None
+    normalized = str(docking_type).strip().lower()
+    if not normalized:
+        return None
+    if normalized not in ("blind", "pocket"):
         raise ValueError(
             f"Unsupported docking type {docking_type!r}; expected 'blind' or 'pocket'."
         )
-    return docking_type
+    return normalized
+
+
+def _get_docking_type(cfg: Any) -> str:
+    """Resolve normalized docking type (``"blind"`` or ``"pocket"``) from ``cfg``."""
+    raw = _cfg_get(cfg, "type", "blind")
+    normalized = _normalize_docking_type(None if raw is None else str(raw))
+    return normalized or "blind"
 
 
 def _repo_id_slug(repo_id: str) -> str:
@@ -604,8 +622,11 @@ def load_score_and_confidence_models(
         mismatches, and returns ``conf_model=None, conf_cfg=None`` cleanly when
         confidence scoring is skipped or absent in pocket mode.
       - Explicit paths (backward compatible):
-        ``load_score_and_confidence_models(score_dir, conf_dir=None, strict=True)``,
-        or a single bundle directory path containing ``score_model/``.
+        ``load_score_and_confidence_models(score_dir, conf_dir=None, strict=True)`` for
+        direct leaf directories, or a bundle directory path containing ``score_model/``
+        and/or ``pocket/score_model/`` (resolved via :func:`resolve_model_dirs` so
+        pocket bundles resolve pocket-first with optional confidence and blind bundles
+        fail fast when ``load_confidence=True`` and ``confidence_model/`` is missing).
 
     Automatically dispatches :class:`DiffDockAllAtomScoreModel` when
     ``score_cfg.all_atoms`` is ``True``, otherwise :class:`DiffDockScoreModel`.
@@ -614,18 +635,20 @@ def load_score_and_confidence_models(
         score directory (or bundle directory) path, or ``None``.
     :param conf_dir: Optional explicit confidence model directory when passing ``score_dir``.
     :param cfg: Optional keyword ``InferenceConfig``/mapping (may also supply ``type``
-        validation alongside explicit ``score_dir``).
+        for bundle resolution and validation alongside explicit ``score_dir``).
     :param score_dir: Optional keyword explicit score model directory path.
     :param load_confidence: When ``False``, skip loading the confidence model and return
         ``(score_model, score_cfg, None, None)``.
     :param strict: Whether to enforce exact weight-key matching in ``load_weights``.
     :param use_custom_kernel: Enable custom Metal tensor-product kernels in ``e3nn-mlx``.
-    :param docking_type: Optional explicit ``"blind"`` / ``"pocket"`` validation override.
+    :param docking_type: Optional explicit ``"blind"`` / ``"pocket"`` resolution and
+        validation override (``None`` or blank strings are treated as unset).
     :return: Tuple ``(score_model, score_cfg, conf_model, conf_cfg)`` where confidence
         entries are ``None`` when confidence loading is skipped or unavailable.
     :raises FileNotFoundError: If a required weight or parameter file is missing.
     :raises TypeError: If conflicting positional and keyword arguments are supplied.
-    :raises ValueError: If the resolved score checkpoint mismatches the requested docking type.
+    :raises ValueError: If ``docking_type`` is invalid or the resolved score checkpoint
+        mismatches the requested docking type.
     """
     is_first_path = isinstance(cfg_or_score_dir, (str, Path, os.PathLike))
     if is_first_path:
@@ -639,38 +662,57 @@ def load_score_and_confidence_models(
         eff_cfg = cfg_or_score_dir if cfg_or_score_dir is not None else cfg
         explicit_score_path = Path(score_dir).expanduser() if score_dir is not None else None
 
+    if explicit_score_path is None and conf_dir is not None:
+        raise TypeError("conf_dir requires score_dir when not resolving paths from cfg.")
+
+    override_type = _normalize_docking_type(docking_type)
+
     if explicit_score_path is not None:
-        if (
-            conf_dir is None
-            and not _is_model_leaf_dir(explicit_score_path)
-            and (explicit_score_path / "score_model").is_dir()
-        ):
-            resolved_score_dir = explicit_score_path / "score_model"
-            cand_conf = explicit_score_path / "confidence_model"
-            resolved_conf_dir: Path | None = (
-                cand_conf if (load_confidence and _is_model_leaf_dir(cand_conf)) else None
-            )
-        else:
+        expected_type: str | None = (
+            override_type
+            if override_type is not None
+            else (_get_docking_type(eff_cfg) if eff_cfg is not None else None)
+        )
+        if conf_dir is not None or _is_model_leaf_dir(explicit_score_path):
             resolved_score_dir = explicit_score_path
-            resolved_conf_dir = (
+            resolved_conf_dir: Path | None = (
                 Path(conf_dir).expanduser() if (load_confidence and conf_dir is not None) else None
             )
-        if docking_type is not None:
-            expected_type: str | None = str(docking_type).strip().lower()
-        elif eff_cfg is not None:
-            expected_type = _get_docking_type(eff_cfg)
         else:
-            expected_type = None
+            bundle_arg = (
+                str(explicit_score_path.resolve())
+                if str(explicit_score_path) in _UPSTREAM_LEGACY_SCORE_DIRS
+                else str(explicit_score_path)
+            )
+            if expected_type in ("pocket", "blind"):
+                resolved_score_dir, resolved_conf_dir = resolve_model_dirs(
+                    {"type": expected_type, "model_dir": bundle_arg},
+                    require_confidence=load_confidence,
+                )
+            elif not explicit_score_path.exists():
+                raise FileNotFoundError(f"Model directory does not exist: {explicit_score_path}")
+            elif (explicit_score_path / "score_model").is_dir():
+                inferred_type = (
+                    "pocket"
+                    if load_model_parameters(explicit_score_path / "score_model").all_atoms
+                    else "blind"
+                )
+                resolved_score_dir, resolved_conf_dir = resolve_model_dirs(
+                    {"type": inferred_type, "model_dir": bundle_arg},
+                    require_confidence=load_confidence,
+                )
+            elif (explicit_score_path / "pocket" / "score_model").is_dir():
+                resolved_score_dir, resolved_conf_dir = resolve_model_dirs(
+                    {"type": "pocket", "model_dir": bundle_arg},
+                    require_confidence=load_confidence,
+                )
+            else:
+                resolved_score_dir = explicit_score_path
+                resolved_conf_dir = None
     else:
-        if conf_dir is not None:
-            raise TypeError("conf_dir requires score_dir when not resolving paths from cfg.")
+        expected_type = override_type if override_type is not None else _get_docking_type(eff_cfg)
         resolved_score_dir, resolved_conf_dir = resolve_model_dirs(
             eff_cfg, require_confidence=load_confidence
-        )
-        expected_type = (
-            str(docking_type).strip().lower()
-            if docking_type is not None
-            else _get_docking_type(eff_cfg)
         )
 
     score_params = load_model_parameters(resolved_score_dir)
