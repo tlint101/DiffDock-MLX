@@ -566,6 +566,34 @@ def resolve_lm_config(params: Mapping[str, Any]) -> tuple[str | None, int]:
     return lm_type, lm_dim
 
 
+def validate_lig_batch(
+    lig_batch: mx.array | None,
+    *,
+    num_graphs: int,
+    n_lig: int,
+) -> mx.array:
+    """
+    Validate ``lig_batch`` for multi-graph (``num_graphs > 1``) model inputs.
+
+    :param lig_batch: Per-atom graph index vector of shape ``(n_lig,)``, or ``None``.
+    :param num_graphs: Number of batched graphs (``> 1``).
+    :param n_lig: Total number of ligand atoms across all graphs in the batch.
+    :return: The validated ``lig_batch`` array.
+    :raises ValueError: If ``lig_batch`` is ``None`` or does not have shape ``(n_lig,)``.
+    """
+    if lig_batch is None:
+        raise ValueError(
+            "lig_batch is required when num_graphs > 1 "
+            f"(got num_graphs={num_graphs}, lig_batch=None)"
+        )
+    if tuple(lig_batch.shape) != (int(n_lig),):
+        raise ValueError(
+            f"lig_batch must have shape ({int(n_lig)},) when num_graphs={num_graphs}, "
+            f"got {tuple(lig_batch.shape)}"
+        )
+    return lig_batch
+
+
 def get_irrep_seq(
     ns: int, nv: int, use_second_order_repr: bool, reduce_pseudoscalars: bool
 ) -> list[str]:
@@ -1343,4 +1371,5 @@ __all__ = [
     "scatter_sum",
     "sinusoidal_embedding",
     "unsimplified_full_tp_irreps",
+    "validate_lig_batch",
 ]

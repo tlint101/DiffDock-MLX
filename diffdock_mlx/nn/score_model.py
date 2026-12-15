@@ -31,6 +31,7 @@ from diffdock_mlx.nn.equivariant import (
     resolve_lm_config,
     scatter_mean,
     unsimplified_full_tp_irreps,
+    validate_lig_batch,
 )
 
 _COMPILED_CACHE_MAXSIZE: int = 16
@@ -1467,8 +1468,8 @@ class DiffDockScoreModel(nn.Module):
         self, inputs: ScoreModelInputs
     ) -> tuple[tuple[mx.array, ...], tuple[int, int, int, int, bool, bool]]:
         num_graphs = int(inputs.num_graphs)
-        if num_graphs <= 0:
-            raise ValueError(f"num_graphs must be positive, got {num_graphs}")
+        if num_graphs < 1:
+            raise ValueError(f"num_graphs must be >= 1, got {num_graphs}")
         n_lig = int(inputs.lig_pos.shape[0])
         n_rec = int(inputs.rec_pos.shape[0])
         n_rot_bonds = int(inputs.tor_bonds.shape[1])
@@ -1542,12 +1543,9 @@ class DiffDockScoreModel(nn.Module):
                 ]
             )
         if num_graphs > 1:
-            lig_batch = (
-                inputs.lig_batch
-                if inputs.lig_batch is not None
-                else mx.zeros((n_lig,), dtype=mx.int32)
+            base_tensors.append(
+                validate_lig_batch(inputs.lig_batch, num_graphs=num_graphs, n_lig=n_lig)
             )
-            base_tensors.append(lig_batch)
         return tuple(base_tensors), (
             num_graphs,
             n_lig,
