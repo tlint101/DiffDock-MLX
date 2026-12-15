@@ -174,14 +174,10 @@ def _parse_pocket_center_row(
         if any coordinate cannot be parsed as a finite float.
     """
     axis_names = ("pocket_center_x", "pocket_center_y", "pocket_center_z")
-    raw_vals: list[str | None] = []
-    for col in pc_cols:
-        if col is None:
-            raw_vals.append(None)
-        else:
-            cell = row_data.get(col)
-            stripped = cell.strip() if cell is not None else ""
-            raw_vals.append(stripped if stripped else None)
+    raw_vals = [
+        _clean_csv_cell(row_data.get(col)) if col is not None else None
+        for col in pc_cols
+    ]
 
     filled_count = sum(v is not None for v in raw_vals)
     if filled_count == 0:
@@ -419,12 +415,12 @@ def load_batch_dataframe(
 
 
 def extract_primary_confidence(confidence: Any) -> float:
-    """Safely slice the primary confidence logit (``reshape(-1)[0]``), clamping ``NaN`` to ``-1000.0``."""
+    """Safely slice the primary confidence logit (``reshape(-1)[0]``), clamping non-finite (``NaN``/``±Inf``) values to ``-1000.0``."""
     arr = np.asarray(confidence, dtype=np.float64).reshape(-1)
     if arr.size == 0:
         return -1000.0
     val = float(arr[0])
-    if np.isnan(val):
+    if not math.isfinite(val):
         return -1000.0
     return val
 
