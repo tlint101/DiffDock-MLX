@@ -1973,21 +1973,48 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--no_random",
-        action="store_true",
+        nargs="?",
+        const=True,
+        type=_parse_cli_bool,
         default=None,
-        help="Disable random prior translation and diffusion noise.",
+        metavar="{true,false}",
+        help=(
+            "Disable random prior translation and diffusion noise. "
+            "Accepts bare --no_random or --no_random {true,false}."
+        ),
+    )
+    parser.add_argument(
+        "--no_random_pocket",
+        nargs="?",
+        const=True,
+        type=_parse_cli_bool,
+        default=None,
+        metavar="{true,false}",
+        help="Disable random initial translation noise around the pocket center in pocket mode.",
     )
     parser.add_argument(
         "--no_model",
-        action="store_true",
+        nargs="?",
+        const=True,
+        type=_parse_cli_bool,
         default=None,
-        help="Skip score model evaluation (debug / prior sampling only).",
+        metavar="{true,false}",
+        help=(
+            "Skip score model evaluation (debug / prior sampling only). "
+            "Accepts bare --no_model or --no_model {true,false}."
+        ),
     )
     parser.add_argument(
         "--choose_residue",
-        action="store_true",
+        nargs="?",
+        const=True,
+        type=_parse_cli_bool,
         default=None,
-        help="Initialize poses near a randomly chosen receptor CA residue.",
+        metavar="{true,false}",
+        help=(
+            "Initialize poses near a randomly chosen receptor CA residue. "
+            "Accepts bare --choose_residue or --choose_residue {true,false}."
+        ),
     )
     parser.add_argument(
         "--seed",
