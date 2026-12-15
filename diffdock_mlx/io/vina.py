@@ -63,7 +63,29 @@ def _clean_receptor_pdb(
     *,
     default_his_to_hie: bool = False,
 ) -> Path:
-    """Strip ``HETATM``/``ANISOU``/extra ``MODEL``s/altlocs != A to match DiffDock receptor atoms."""
+    """
+    Write a cleaned receptor ``.pdb`` for Meeko/VinaMetal preparation when needed.
+
+    Retains only the first ``MODEL``, strips ``ANISOU`` records, keeps the first
+    alternate location encountered per ``(chainID + resSeq + iCode, atomName)``
+    atom key (clearing its altloc column to ``" "``), optionally renames ``HIS``
+    to ``HIE``, and ensures every emitted record terminates with a newline before
+    appending an ``END`` record.
+
+    ``HETATM`` records are intentionally stripped during ``.pdb`` cleanup so raw
+    crystallographic waters, co-crystallized ligands, and unparameterized
+    cofactors do not cause Meeko receptor-preparation errors or spurious Vina
+    clashes. Pass a pre-prepared ``.pdbqt`` file if non-polymer cofactors or
+    metals should be scored by VinaMetal.
+
+    :param pdb_path: Input receptor structure path (returned unchanged unless ``.pdb``
+        and cleanup or rewriting is required).
+    :param tmp_dir: Temporary directory where the cleaned ``.pdb`` is written.
+    :param default_his_to_hie: If ``True``, rename ``HIS`` residues to ``HIE`` for
+        Meeko pH 7.4 fallback when unhydrogenated PDBs tie ``HIE``/``HID``.
+    :return: Path to the cleaned temporary ``.pdb``, or ``pdb_path`` unchanged if no
+        rewrite is needed.
+    """
     if pdb_path.suffix.lower() != ".pdb":
         return pdb_path
 
@@ -78,6 +100,7 @@ def _clean_receptor_pdb(
 
     kept: list[str] = []
     seen_model = False
+    seen_atoms: set[tuple[str, str]] = set()
     for ln in lines:
         if ln.startswith("MODEL"):
             if seen_model:
@@ -90,16 +113,22 @@ def _clean_receptor_pdb(
             continue
         if ln.startswith("ATOM  "):
             alt = ln[16] if len(ln) > 16 else " "
-            if alt not in (" ", "A"):
-                continue
-            out_ln = ln
-            if alt == "A":
-                out_ln = out_ln[:16] + " " + out_ln[17:]
+            atom_key = (ln[21:27], ln[12:16])
+            if alt != " ":
+                if atom_key in seen_atoms:
+                    continue
+                seen_atoms.add(atom_key)
+                out_ln = ln[:16] + " " + ln[17:]
+            else:
+                seen_atoms.add(atom_key)
+                out_ln = ln
             if default_his_to_hie and out_ln[17:20] == "HIS":
                 out_ln = out_ln[:17] + "HIE" + out_ln[20:]
+            if not out_ln.endswith("\n"):
+                out_ln += "\n"
             kept.append(out_ln)
         elif ln.startswith(("TER", "END")):
-            kept.append(ln)
+            kept.append(ln if ln.endswith("\n") else ln + "\n")
     if not any(ln.startswith("END") for ln in kept):
         kept.append("END\n")
 
