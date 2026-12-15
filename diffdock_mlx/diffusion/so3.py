@@ -12,6 +12,7 @@ from __future__ import annotations
 import os
 import sys
 import tempfile
+import zipfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -39,7 +40,9 @@ VALID_SO3_TABLES: tuple[str, ...] = ("diffdock_l", "pocket")
 
 DEFAULT_TABLES_CACHE_DIR = Path.home() / ".cache" / "diffdock-mlx" / "tables"
 _SO3_CACHE_FILENAME = "so3_tables_v1.npz"
+_SO3_SCORE_NORM_FILENAME = "so3_exp_score_norm_v1.npy"
 _POCKET_SO3_CACHE_FILENAME = "pocket_so3_tables_v1.npz"
+_POCKET_SO3_SCORE_NORM_FILENAME = "pocket_so3_exp_score_norm_v1.npy"
 
 
 @dataclass(frozen=True)
@@ -53,6 +56,7 @@ class _SO3TableSpec:
     l_expansion: int
     exp_factor: float
     cache_filename: str
+    score_norm_cache_filename: str
 
 
 _DIFFDOCK_L_SPEC = _SO3TableSpec(
@@ -63,6 +67,7 @@ _DIFFDOCK_L_SPEC = _SO3TableSpec(
     l_expansion=L_EXPANSION,
     exp_factor=0.5,
     cache_filename=_SO3_CACHE_FILENAME,
+    score_norm_cache_filename=_SO3_SCORE_NORM_FILENAME,
 )
 
 _POCKET_SPEC = _SO3TableSpec(
@@ -73,6 +78,7 @@ _POCKET_SPEC = _SO3TableSpec(
     l_expansion=POCKET_L_EXPANSION,
     exp_factor=1.0,
     cache_filename=_POCKET_SO3_CACHE_FILENAME,
+    score_norm_cache_filename=_POCKET_SO3_SCORE_NORM_FILENAME,
 )
 
 
@@ -105,6 +111,7 @@ class SO3Tables:
 
 
 _CACHED_TABLES: dict[Path, SO3Tables] = {}
+_CACHED_EXP_SCORE_NORMS: dict[Path, np.ndarray] = {}
 
 
 def _compute_so3_tables(spec: _SO3TableSpec = _DIFFDOCK_L_SPEC) -> SO3Tables:
@@ -178,6 +185,99 @@ def _atomic_write(path: Path, writer: Callable[[str], None], *, suffix: str) -> 
         if os.path.exists(tmp_name):
             os.unlink(tmp_name)
         raise
+
+
+def _save_exp_score_norm_atomic(path: Path, arr: np.ndarray) -> None:
+    """
+    Atomically write a 1-D float64 ``exp_score_norms`` array to ``path``.
+
+    :param path: Destination ``.npy`` file path.
+    :param arr: 1-D array of expected score norms.
+    """
+    _atomic_write(
+        path,
+        lambda tmp: np.save(tmp, np.ascontiguousarray(arr, dtype=np.float64)),
+        suffix=".npy",
+    )
+
+
+def _load_exp_score_norm_from_disk(
+    path: Path, spec: _SO3TableSpec = _DIFFDOCK_L_SPEC
+) -> np.ndarray | None:
+    """
+    Load and validate a cached 1-D ``exp_score_norms`` ``.npy`` table if present.
+
+    :param path: Path to the ``.npy`` cache file.
+    :param spec: Grid specification used to validate the loaded shape.
+    :return: Contiguous float64 array of shape ``(spec.n_eps,)`` or ``None``.
+    """
+    if not path.is_file():
+        return None
+    try:
+        loaded = np.load(path, allow_pickle=False)
+        if not isinstance(loaded, np.ndarray):
+            if hasattr(loaded, "close"):
+                loaded.close()
+            return None
+        arr = np.asarray(loaded, dtype=np.float64)
+        if arr.ndim != 1 or arr.shape != (spec.n_eps,):
+            return None
+        return np.ascontiguousarray(arr, dtype=np.float64)
+    except (OSError, ValueError, zipfile.BadZipFile):
+        return None
+
+
+def _get_exp_score_norms(
+    cache_dir: Path | str | None = None,
+    *,
+    table: str = "diffdock_l",
+) -> np.ndarray:
+    """
+    Fast-path 16 KB / 8 KB loader for ``exp_score_norms`` without pinning full tables.
+
+    Avoids loading or retaining the 64–96 MB ``cdf_vals`` and ``score_norms`` arrays
+    in :data:`_CACHED_TABLES` during inference.
+
+    :param cache_dir: Optional directory for cached lookup tables; defaults to
+        ``~/.cache/diffdock-mlx/tables/``.
+    :param table: Table variant (``"diffdock_l"`` or ``"pocket"``).
+    :return: Contiguous float64 ``exp_score_norms`` array of shape ``(spec.n_eps,)``.
+    :raises ValueError: If ``table`` is not supported.
+    """
+    spec = _resolve_table_spec(table)
+    root = Path(cache_dir).expanduser() if cache_dir is not None else DEFAULT_TABLES_CACHE_DIR
+    sn_path = root / spec.score_norm_cache_filename
+    if sn_path in _CACHED_EXP_SCORE_NORMS:
+        return _CACHED_EXP_SCORE_NORMS[sn_path]
+
+    tables_path = root / spec.cache_filename
+    if tables_path in _CACHED_TABLES:
+        arr = _CACHED_TABLES[tables_path].exp_score_norms
+        _CACHED_EXP_SCORE_NORMS[sn_path] = arr
+        return arr
+
+    arr = _load_exp_score_norm_from_disk(sn_path, spec=spec)
+    if arr is not None:
+        _CACHED_EXP_SCORE_NORMS[sn_path] = arr
+        return arr
+
+    if tables_path.is_file():
+        try:
+            with np.load(tables_path) as data:
+                arr_npz = np.asarray(data["exp_score_norms"], dtype=np.float64)
+            if arr_npz.ndim == 1 and arr_npz.shape == (spec.n_eps,):
+                arr = np.ascontiguousarray(arr_npz, dtype=np.float64)
+                _save_exp_score_norm_atomic(sn_path, arr)
+                _CACHED_EXP_SCORE_NORMS[sn_path] = arr
+                return arr
+        except (OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile):
+            pass
+
+    tables = _compute_so3_tables(spec=spec)
+    _save_tables_atomic(tables_path, tables)
+    _save_exp_score_norm_atomic(sn_path, tables.exp_score_norms)
+    _CACHED_EXP_SCORE_NORMS[sn_path] = tables.exp_score_norms
+    return tables.exp_score_norms
 
 
 def _save_tables_atomic(path: Path, tables: SO3Tables) -> None:
@@ -432,6 +532,9 @@ def score_norm(
     """
     Look up expected IGSO(3) score norm ``sqrt(E[||s||^2] / pi)`` as float32.
 
+    Uses the lightweight ``exp_score_norms`` fast-path cache so inference never
+    loads or pins the full 64–96 MB ``cdf_vals``/``score_norms`` lookup tables.
+
     :param eps: Scalar or array of IGSO(3) noise scales.
     :param cache_dir: Optional lookup table cache directory.
     :param table: Table variant (``"diffdock_l"`` or ``"pocket"``).
@@ -442,9 +545,9 @@ def score_norm(
     mx_mod = sys.modules.get("mlx.core")
     is_mlx = mx_mod is not None and isinstance(eps, mx_mod.array)
     eps_np = np.asarray(eps, dtype=np.float64)
-    tables = get_so3_tables(cache_dir=cache_dir, table=table)
+    exp_score_norms = _get_exp_score_norms(cache_dir=cache_dir, table=table)
     idx = _eps_to_index(eps_np, spec=spec)
-    out = np.asarray(tables.exp_score_norms[idx], dtype=np.float32)
+    out = np.asarray(exp_score_norms[idx], dtype=np.float32)
     if is_mlx and mx_mod is not None:
         return mx_mod.array(out, dtype=mx_mod.float32)
     return out
