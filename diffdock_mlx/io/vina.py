@@ -281,8 +281,8 @@ def score_poses_vinametal(
         ``vina-metal>=0.2.0`` presets: ``"vina"`` (alias ``"default"``), ``"vinardo"``,
         ``"ad4_scoring"``, ``"dkoes_scoring"``, and ``"dkoes_fast"``.
     :param remove_hs: Strip hydrogens from ``rdkit_mol`` before setting pose coords (default ``True``).
-    :return: List of length ``len(poses)`` containing ``VinaScore`` or ``None`` if receptor or
-        per-pose preparation failed (warnings emitted instead of aborting docking).
+    :return: List of length ``len(poses)`` containing ``VinaScore`` or ``None`` if receptor,
+        per-pose preparation, or Metal GPU scoring failed (warnings emitted instead of aborting).
     :raises ValueError: If ``sf_name`` is not a supported ``vina-metal`` scoring function preset.
     :raises RuntimeError: If ``vina-metal`` or ``meeko`` is not installed.
     """
@@ -293,6 +293,10 @@ def score_poses_vinametal(
             f"{VALID_VINA_SCORING_FUNCTIONS}."
         )
 
+    n_poses = len(poses)
+    if n_poses == 0:
+        return []
+
     (
         vina_metal_cls,
         initial_pose_vector_fn,
@@ -301,10 +305,6 @@ def score_poses_vinametal(
         conf_independent_fn,
         meeko_mod,
     ) = _import_vina_metal()
-
-    n_poses = len(poses)
-    if n_poses == 0:
-        return []
 
     rec_path = Path(protein_pdb)
     center = np.asarray(original_center, dtype=np.float64).reshape(1, 3)
@@ -352,31 +352,72 @@ def score_poses_vinametal(
         if not valid_ligs:
             return results
 
-        use_smina = str(getattr(vm._table, "taxonomy", "xs19")).strip().lower() == "smina"
-        all_active = np.concatenate(
-            [_ligand_active_coords(lig, use_smina=use_smina) for lig in valid_ligs],
-            axis=0,
-        )
-        max_extent = float(np.max(all_active.max(axis=0) - all_active.min(axis=0) + 4.0))
+        try:
+            use_smina = str(getattr(vm._table, "taxonomy", "xs19")).strip().lower() == "smina"
+            all_active = np.concatenate(
+                [_ligand_active_coords(lig, use_smina=use_smina) for lig in valid_ligs],
+                axis=0,
+            )
+            has_active = all_active.shape[0] > 0
+            max_extent = (
+                float(np.max(all_active.max(axis=0) - all_active.min(axis=0) + 4.0))
+                if has_active
+                else 0.0
+            )
+        except Exception as exc:  # noqa: BLE001
+            warnings.warn(
+                f"VinaMetal GPU scoring failed for {rec_path}: {exc}. "
+                "Skipping Vina rescoring for this complex.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            return results
+
+        if not has_active:
+            warnings.warn(
+                f"VinaMetal found no active ligand atoms for {rec_path}; "
+                "skipping Vina rescoring for this complex.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            return results
 
         if max_extent <= _MAX_BATCH_BOX_EXTENT_A:
-            scored = _score_batch_metal_non_cache(
-                vm,
-                valid_ligs,
-                initial_pose_vector_fn=initial_pose_vector_fn,
-                conf_independent_fn=conf_independent_fn,
-            )
+            try:
+                scored = _score_batch_metal_non_cache(
+                    vm,
+                    valid_ligs,
+                    initial_pose_vector_fn=initial_pose_vector_fn,
+                    conf_independent_fn=conf_independent_fn,
+                )
+            except Exception as exc:  # noqa: BLE001
+                warnings.warn(
+                    f"VinaMetal GPU scoring failed for {rec_path}: {exc}. "
+                    "Skipping Vina rescoring for this complex.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                return results
             for idx, score in zip(valid_indices, scored, strict=True):
                 results[idx] = score
         else:
             # Wildly scattered outlier poses: score per pose with tight 3x3x3 cell lists to cap memory.
             for idx, lig in zip(valid_indices, valid_ligs, strict=True):
-                results[idx] = _score_batch_metal_non_cache(
-                    vm,
-                    [lig],
-                    initial_pose_vector_fn=initial_pose_vector_fn,
-                    conf_independent_fn=conf_independent_fn,
-                )[0]
+                try:
+                    score = _score_batch_metal_non_cache(
+                        vm,
+                        [lig],
+                        initial_pose_vector_fn=initial_pose_vector_fn,
+                        conf_independent_fn=conf_independent_fn,
+                    )[0]
+                except Exception as exc:  # noqa: BLE001
+                    warnings.warn(
+                        f"VinaMetal GPU scoring failed for pose {idx}: {exc}.",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
+                    continue
+                results[idx] = score
 
     return results
 
