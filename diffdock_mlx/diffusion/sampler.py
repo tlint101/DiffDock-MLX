@@ -895,6 +895,10 @@ def sample_poses(
         inf_sched_beta=eff_cfg.inf_sched_beta,
     )
     actual_steps = eff_cfg.effective_steps
+    if actual_steps <= 0 or actual_steps > len(t_schedule):
+        raise ValueError(
+            f"actual_steps ({actual_steps}) must be in [1, len(t_schedule)={len(t_schedule)}]"
+        )
     if step_noise is not None and len(step_noise) != actual_steps:
         raise ValueError(
             f"step_noise length ({len(step_noise)}) != actual_steps ({actual_steps})"

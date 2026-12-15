@@ -179,18 +179,18 @@ class InferenceConfig:
     extra: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        self.type = str(self.type).strip().lower()
-        if isinstance(self.ref_ligand, Path):
-            self.ref_ligand = str(self.ref_ligand)
+        for str_field in ("type", "vina_sf", "rank_by", "sdf_mode", "pb_mode", "pb_filter"):
+            setattr(self, str_field, str(getattr(self, str_field)).strip().lower())
+        if self.ref_ligand is not None:
+            self.ref_ligand = str(self.ref_ligand).strip() or None
         self.pocket_center = _parse_pocket_center(self.pocket_center)
         self.pocket_buffer = float(self.pocket_buffer)
-        self.include_hetatm = _parse_bool("include_hetatm", self.include_hetatm)
-        self.skip_confidence = _parse_bool("skip_confidence", self.skip_confidence)
-        self.vina_sf = str(self.vina_sf).strip().lower()
-        self.rank_by = str(self.rank_by).strip().lower()
-        self.sdf_mode = str(self.sdf_mode).strip().lower()
-        self.pb_mode = str(self.pb_mode).strip().lower()
-        self.pb_filter = str(self.pb_filter).strip().lower()
+        for bool_field in sorted(_BOOL_INFERENCE_FIELDS):
+            setattr(self, bool_field, _parse_bool(bool_field, getattr(self, bool_field)))
+        for int_field in sorted(_INT_INFERENCE_FIELDS):
+            val = getattr(self, int_field)
+            if val is not None or int_field not in ("actual_steps", "seed"):
+                setattr(self, int_field, _parse_int(int_field, val))
         if self.type not in VALID_DOCKING_TYPES:
             raise ValueError(
                 f"Unsupported type {self.type!r}; expected one of {VALID_DOCKING_TYPES}."
@@ -198,6 +198,13 @@ class InferenceConfig:
         if not math.isfinite(self.pocket_buffer) or self.pocket_buffer < 0.0:
             raise ValueError(
                 f"pocket_buffer must be a finite non-negative number, got {self.pocket_buffer!r}."
+            )
+        if self.inference_steps <= 0:
+            raise ValueError(f"inference_steps must be positive, got {self.inference_steps}")
+        eff_steps = self.effective_steps
+        if eff_steps <= 0 or eff_steps > self.inference_steps:
+            raise ValueError(
+                f"actual_steps ({eff_steps}) must be in [1, inference_steps={self.inference_steps}]"
             )
         if self.poses <= 0:
             raise ValueError(f"poses must be positive, got {self.poses}")
@@ -345,6 +352,12 @@ def _parse_bool(key: str, value: Any) -> bool:
     raise ValueError(f"Invalid boolean value for {key!r}: {value!r}")
 
 
+def _parse_int(key: str, value: Any) -> int:
+    if isinstance(value, bool):
+        raise TypeError(f"{key} must be an integer, got bool {value!r}")
+    return int(value)
+
+
 def _parse_pocket_center(value: Any) -> tuple[float, float, float] | None:
     """
     Parse and validate an optional 3D pocket center coordinate triple.
@@ -406,7 +419,7 @@ def _coerce_inference_value(key: str, value: Any) -> Any:
     if key in _FLOAT_INFERENCE_FIELDS:
         return float(value)
     if key in _INT_INFERENCE_FIELDS:
-        return int(value)
+        return _parse_int(key, value)
     if key in _BOOL_INFERENCE_FIELDS:
         return _parse_bool(key, value)
     if isinstance(value, Path):
@@ -449,19 +462,6 @@ def _apply_vina_and_pocket_override_rules(
         target["pocket_center"] = None
     elif has_center and not has_ref:
         target["ref_ligand"] = None
-
-
-def _validate_inference_config(cfg: InferenceConfig) -> InferenceConfig:
-    """Validate step counts and pose count on a resolved :class:`InferenceConfig`."""
-    if cfg.inference_steps <= 0:
-        raise ValueError(f"inference_steps must be positive, got {cfg.inference_steps}")
-    if cfg.effective_steps <= 0 or cfg.effective_steps > cfg.inference_steps:
-        raise ValueError(
-            f"actual_steps ({cfg.effective_steps}) must be in [1, inference_steps={cfg.inference_steps}]"
-        )
-    if cfg.poses <= 0:
-        raise ValueError(f"poses must be positive, got {cfg.poses}")
-    return cfg
 
 
 def load_inference_config(
@@ -544,7 +544,7 @@ def load_inference_config(
     if extra:
         kwargs["extra"] = extra
 
-    return _validate_inference_config(InferenceConfig(**kwargs))
+    return InferenceConfig(**kwargs)
 
 
 def merge_inference_config(
@@ -600,7 +600,7 @@ def merge_inference_config(
         if eff_inf is not None and eff_inf > 0 and eff_act is not None and eff_act > eff_inf:
             patch["actual_steps"] = eff_inf
 
-    return _validate_inference_config(replace(base, **patch))
+    return replace(base, **patch)
 
 
 @dataclass
