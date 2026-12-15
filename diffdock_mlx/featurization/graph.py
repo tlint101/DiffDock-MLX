@@ -658,6 +658,7 @@ def _build_radius_rec_edges(
     *,
     receptor_radius: float = 15.0,
     c_alpha_max_neighbors: int | None = 24,
+    _cdist_threshold: int = 2500,
 ) -> np.ndarray:
     """Build DiffDock-Pocket / v1.0 C-alpha radius+cap edges matching ``get_fullrec_graph``.
 
@@ -670,7 +671,9 @@ def _build_radius_rec_edges(
     :param ca_coords: Receptor C-alpha coordinates, shape ``(N_res, 3)``.
     :param receptor_radius: C-alpha distance cutoff in Ångströms (default ``15.0``).
     :param c_alpha_max_neighbors: Maximum neighbors per residue (default ``24``;
-        ``None`` disables the cap).
+        ``None`` disables the cap; ``<= 0`` returns empty edges).
+    :param _cdist_threshold: Internal residue-count cutoff switching from dense
+        ``cdist`` to ``cKDTree`` (default ``2500``).
     :return: ``rec_edge_index`` of shape ``(2, E_rec)``, ``int64``.
     """
     coords = np.asarray(ca_coords, dtype=np.float32)
@@ -680,11 +683,13 @@ def _build_radius_rec_edges(
 
     cutoff = float(receptor_radius)
     max_nbr = int(c_alpha_max_neighbors) if c_alpha_max_neighbors is not None else None
+    if max_nbr is not None and max_nbr <= 0:
+        return np.zeros((2, 0), dtype=np.int64)
 
     src_list: list[np.ndarray] = []
     dst_list: list[np.ndarray] = []
 
-    if n <= 2500:
+    if n <= _cdist_threshold:
         distances = cdist(coords, coords)
         for i in range(n):
             row_d = distances[i]
@@ -702,30 +707,42 @@ def _build_radius_rec_edges(
                 src_list.append(np.full((dst.shape[0],), i, dtype=np.int64))
                 dst_list.append(dst.astype(np.int64))
     else:
-        tree = cKDTree(coords.astype(np.float64))
-        query_r = cutoff * (1.0 + 1e-6)
-        ball_lists = tree.query_ball_point(coords.astype(np.float64), query_r)
+        coords_f64 = coords.astype(np.float64)
+        tree = cKDTree(coords_f64)
+        if cutoff > 0.0:
+            query_r = cutoff * (1.0 + 1e-6)
+            ball_lists = tree.query_ball_point(coords_f64, query_r)
+        else:
+            ball_lists = [[] for _ in range(n)]
         for i, raw_nbrs in enumerate(ball_lists):
             cand = np.asarray(raw_nbrs, dtype=np.int64)
             cand = cand[cand != i]
             if cand.size > 0:
-                dists = np.linalg.norm(
-                    coords[cand].astype(np.float64) - coords[i].astype(np.float64),
-                    axis=-1,
-                )
+                dists = np.linalg.norm(coords_f64[cand] - coords_f64[i], axis=-1)
                 keep = dists < cutoff
                 cand = cand[keep]
                 dists = dists[keep]
                 if max_nbr is not None and cand.size > max_nbr:
-                    order = np.argsort(dists, kind="stable")[:max_nbr]
+                    order = np.lexsort((cand, dists))[:max_nbr]
                     cand = cand[order]
                 else:
                     cand = np.sort(cand)
             if cand.size == 0:
-                _, idx = tree.query(coords[i].astype(np.float64), k=2)
-                idx_arr = np.asarray(idx, dtype=np.int64).reshape(-1)
-                idx_arr = idx_arr[idx_arr != i]
-                cand = idx_arr[:1]
+                nn_dists, nn_idx = tree.query(coords_f64[i], k=2)
+                nn_dists_arr = np.asarray(nn_dists, dtype=np.float64).reshape(-1)
+                nn_idx_arr = np.asarray(nn_idx, dtype=np.int64).reshape(-1)
+                other_mask = nn_idx_arr != i
+                min_d = float(nn_dists_arr[other_mask][0])
+                tie_cand = np.asarray(
+                    tree.query_ball_point(coords_f64[i], min_d * (1.0 + 1e-6) + 1e-12),
+                    dtype=np.int64,
+                )
+                tie_cand = tie_cand[tie_cand != i]
+                if tie_cand.size > 0:
+                    tie_dists = np.linalg.norm(coords_f64[tie_cand] - coords_f64[i], axis=-1)
+                    cand = tie_cand[np.lexsort((tie_cand, tie_dists))[:1]]
+                else:
+                    cand = nn_idx_arr[other_mask][:1]
             if cand.size > 0:
                 src_list.append(np.full((cand.size,), i, dtype=np.int64))
                 dst_list.append(cand.astype(np.int64))
@@ -796,7 +813,7 @@ def build_receptor_graph(
             c_alpha_max_neighbors=c_alpha_max_neighbors,
         )
     else:
-        k_ca = int(c_alpha_max_neighbors) if c_alpha_max_neighbors else 32
+        k_ca = int(c_alpha_max_neighbors) if c_alpha_max_neighbors is not None else 32
         rec_edge_index = knn_graph(
             receptor.ca_coords, k=k_ca, loop=False, flow="source_to_target"
         )
@@ -807,7 +824,11 @@ def build_receptor_graph(
     assert receptor.atom_coords is not None
     assert receptor.atom_to_res_index is not None
 
-    k_atom = int(atom_max_neighbors) if atom_max_neighbors else (32 if use_pocket_rec else 1000)
+    k_atom = (
+        int(atom_max_neighbors)
+        if atom_max_neighbors is not None
+        else (32 if use_pocket_rec else 1000)
+    )
     atom_edge_index = knn_graph(
         receptor.atom_coords, k=k_atom, loop=False, flow="source_to_target"
     )
