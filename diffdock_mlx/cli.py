@@ -208,6 +208,7 @@ def _get_or_load_full_pocket_receptor(
         all_atoms=True,
         center=False,
         include_hetatm=eff_cfg.include_hetatm,
+        atom_mode="pocket",
     )
     full_esm = compute_or_load_esm2_embeddings(
         chains=full_rec.chain_sequences,
@@ -346,7 +347,12 @@ def _prepare_receptor_context(
     from diffdock_mlx.featurization.protein import parse_receptor_pdb
     from diffdock_mlx.nn.weights import resolve_esm2_model_dir
 
-    receptor = parse_receptor_pdb(protein_pdb, all_atoms=need_all_atoms, center=True)
+    receptor = parse_receptor_pdb(
+        protein_pdb,
+        all_atoms=need_all_atoms,
+        center=True,
+        atom_mode="blind",
+    )
 
     esm_embeddings = compute_or_load_esm2_embeddings(
         chains=receptor.chain_sequences,

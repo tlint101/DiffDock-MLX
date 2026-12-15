@@ -255,7 +255,11 @@ class ReceptorData:
 
     @property
     def num_atoms(self) -> int:
-        return 0 if self.atom_coords is None else int(self.atom_coords.shape[0])
+        if self.atom_coords is not None:
+            return int(self.atom_coords.shape[0])
+        if self.pdb_atom_coords is not None:
+            return int(self.pdb_atom_coords.shape[0])
+        return 0
 
     @property
     def num_hetatm(self) -> int:
@@ -263,7 +267,7 @@ class ReceptorData:
 
     @property
     def all_atoms(self) -> bool:
-        return self.atom_coords is not None
+        return self.atom_coords is not None or self.pdb_atom_coords is not None
 
 
 def _pick_atom(residue: Any, atom_name: str) -> Any | None:
@@ -435,12 +439,62 @@ def _get_residue_segid(res: Any, ca_atom: Any | None = None) -> str:
     return segid
 
 
+_VALID_ATOM_MODES = ("all", "blind", "pocket")
+
+
+def _finalize_atom_chunks(
+    coords_chunks: list[np.ndarray],
+    original_center: np.ndarray,
+    path: Path,
+    feats_chunks: list[Any] | None = None,
+    to_res_chunks: list[np.ndarray] | None = None,
+    *,
+    enabled: bool = True,
+    stack: bool = False,
+) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None]:
+    """Concatenate (or stack), center, and validate extracted atom array chunks.
+
+    :param coords_chunks: Per-residue ``(K, 3)`` arrays (or ``(3,)`` vectors if ``stack=True``).
+    :param original_center: ``(1, 3)`` ``float32`` center subtracted from coordinates.
+    :param path: Source PDB path for error reporting.
+    :param feats_chunks: Optional 4-column feature chunks to combine as ``int64``.
+    :param to_res_chunks: Optional 1D residue-index chunks to concatenate as ``int64``.
+    :param enabled: When ``False``, return ``(None, None, None)`` without allocating.
+    :param stack: If ``True``, stack 1D coordinate vectors and convert features via ``np.asarray``.
+    :return: Tuple ``(coords, features, to_res_index)`` with exact empty fallbacks.
+    :raises ValueError: If centered coordinates contain non-finite values.
+    """
+    if not enabled:
+        return None, None, None
+    if not coords_chunks:
+        return (
+            np.zeros((0, 3), dtype=np.float32),
+            None if feats_chunks is None else np.zeros((0, 4), dtype=np.int64),
+            None if to_res_chunks is None else np.zeros((0,), dtype=np.int64),
+        )
+    raw = (np.stack if stack else np.concatenate)(coords_chunks, axis=0).astype(np.float32)
+    coords = (raw - original_center).astype(np.float32)
+    if not np.all(np.isfinite(coords)):
+        raise ValueError(f"Non-finite receptor atom coordinates found in {path}")
+    if feats_chunks is None:
+        feats = None
+    elif stack:
+        feats = np.asarray(feats_chunks, dtype=np.int64)
+    else:
+        feats = np.concatenate(feats_chunks, axis=0).astype(np.int64)
+    to_res = (
+        None if to_res_chunks is None else np.concatenate(to_res_chunks, axis=0).astype(np.int64)
+    )
+    return coords, feats, to_res
+
+
 def parse_receptor_pdb(
     pdb_path: str | Path,
     *,
     all_atoms: bool = False,
     center: bool = True,
     include_hetatm: bool = False,
+    atom_mode: str = "all",
 ) -> ReceptorData:
     """
     Parse a rigid single- or multi-chain PDB structure via BioPython.
@@ -462,14 +516,28 @@ def parse_receptor_pdb(
         (``resname not in {"HOH", "WAT"}``) ``HETATM`` / cofactor heavy atoms across
         all chains (stripping hydrogens via ``atomic_num != 1`` and mapping element
         ``'CD' -> 'C'``) for integration during :func:`crop_receptor_to_pocket`.
+    :param atom_mode: Which all-atom representation(s) to extract when ``all_atoms=True``:
+        ``"all"`` (default, backward-compatible: canonical ProDy ``atom_*`` plus
+        ``pocket_atom_*`` and ``pdb_atom_*``), ``"blind"`` (canonical ProDy ``atom_*``
+        only), or ``"pocket"`` (``pocket_atom_*`` and ``pdb_atom_*`` only, plus optional
+        ``hetatm_*``).
     :return: ``ReceptorData`` with origin-centered coordinates and file-ordered chains.
     :raises FileNotFoundError: If ``pdb_path`` does not exist.
-    :raises ValueError: If no models or valid protein residues are found in the PDB,
-        or if any extracted coordinates contain non-finite values.
+    :raises ValueError: If ``atom_mode`` is invalid, if no models or valid protein
+        residues are found in the PDB, or if any extracted coordinates contain
+        non-finite values.
     """
+    if atom_mode not in _VALID_ATOM_MODES:
+        raise ValueError(
+            f"Invalid atom_mode={atom_mode!r}; expected one of {_VALID_ATOM_MODES}"
+        )
+
     path = Path(pdb_path)
     if not path.is_file():
         raise FileNotFoundError(f"Receptor PDB file does not exist: {path}")
+
+    extract_blind = all_atoms and atom_mode in ("all", "blind")
+    extract_pocket = all_atoms and atom_mode in ("all", "pocket")
 
     parser = PDBParser(QUIET=True)
     structure = parser.get_structure("receptor", str(path))
@@ -591,7 +659,7 @@ def parse_receptor_pdb(
             ca_coord = np.asarray(ca_atom.get_coord(), dtype=np.float32)
             ca_coords_list.append(ca_coord)
 
-            if all_atoms:
+            if extract_blind:
                 # 1. Canonical DiffDock-L ProDy ATOM_ORDER heavy atoms (100% blind-mode parity).
                 order_key = AA_LONG_TO_SHORT.get(resname, "X")
                 res_atom_names = ATOM_ORDER[order_key]
@@ -619,6 +687,7 @@ def parse_receptor_pdb(
                         np.full((coords_arr.shape[0],), res_counter, dtype=np.int64)
                     )
 
+            if extract_pocket:
                 # 2. Full PDB residue atoms (for DiffDock-Pocket PocketSelector & PDB atom order).
                 res_all_coords: list[np.ndarray] = []
                 res_pdb_heavy_coords: list[np.ndarray] = []
@@ -673,79 +742,22 @@ def parse_receptor_pdb(
     chain_ids = np.asarray(residue_chain_ids, dtype=np.int64)
     chain_sequences = ["".join(chars) for chars in esm_chars_by_chain]
 
-    hetatm_coords: np.ndarray | None = None
-    hetatm_features: np.ndarray | None = None
-    pocket_atom_coords: np.ndarray | None = None
-    pocket_atom_to_res_index: np.ndarray | None = None
-    pdb_atom_coords: np.ndarray | None = None
-    pdb_atom_features: np.ndarray | None = None
-    pdb_atom_to_res_index: np.ndarray | None = None
-
-    if all_atoms:
-        if atom_coords_chunks:
-            raw_atom_coords = np.concatenate(atom_coords_chunks, axis=0).astype(np.float32)
-            atom_coords = (raw_atom_coords - original_center).astype(np.float32)
-            if not np.all(np.isfinite(atom_coords)):
-                raise ValueError(
-                    f"Non-finite receptor atom coordinates found in {path}"
-                )
-            atom_features = np.concatenate(atom_feats_chunks, axis=0).astype(np.int64)
-            atom_to_res_index = np.concatenate(atom_to_res_chunks, axis=0).astype(np.int64)
-        else:
-            atom_coords = np.zeros((0, 3), dtype=np.float32)
-            atom_features = np.zeros((0, 4), dtype=np.int64)
-            atom_to_res_index = np.zeros((0,), dtype=np.int64)
-
-        if pocket_atom_coords_chunks:
-            raw_pocket_atoms = np.concatenate(pocket_atom_coords_chunks, axis=0).astype(
-                np.float32
-            )
-            pocket_atom_coords = (raw_pocket_atoms - original_center).astype(np.float32)
-            if not np.all(np.isfinite(pocket_atom_coords)):
-                raise ValueError(
-                    f"Non-finite receptor atom coordinates found in {path}"
-                )
-            pocket_atom_to_res_index = np.concatenate(
-                pocket_atom_to_res_chunks, axis=0
-            ).astype(np.int64)
-        else:
-            pocket_atom_coords = np.zeros((0, 3), dtype=np.float32)
-            pocket_atom_to_res_index = np.zeros((0,), dtype=np.int64)
-
-        if pdb_atom_coords_chunks:
-            raw_pdb_atoms = np.concatenate(pdb_atom_coords_chunks, axis=0).astype(
-                np.float32
-            )
-            pdb_atom_coords = (raw_pdb_atoms - original_center).astype(np.float32)
-            if not np.all(np.isfinite(pdb_atom_coords)):
-                raise ValueError(
-                    f"Non-finite receptor atom coordinates found in {path}"
-                )
-            pdb_atom_features = np.concatenate(pdb_atom_feats_chunks, axis=0).astype(
-                np.int64
-            )
-            pdb_atom_to_res_index = np.concatenate(
-                pdb_atom_to_res_chunks, axis=0
-            ).astype(np.int64)
-        else:
-            pdb_atom_coords = np.zeros((0, 3), dtype=np.float32)
-            pdb_atom_features = np.zeros((0, 4), dtype=np.int64)
-            pdb_atom_to_res_index = np.zeros((0,), dtype=np.int64)
-
-        if include_hetatm:
-            if hetatm_coords_list:
-                raw_hetatm_coords = np.stack(hetatm_coords_list, axis=0).astype(
-                    np.float32
-                )
-                hetatm_coords = (raw_hetatm_coords - original_center).astype(np.float32)
-                hetatm_features = np.asarray(hetatm_feats_list, dtype=np.int64)
-            else:
-                hetatm_coords = np.zeros((0, 3), dtype=np.float32)
-                hetatm_features = np.zeros((0, 4), dtype=np.int64)
-    else:
-        atom_coords = None
-        atom_features = None
-        atom_to_res_index = None
+    atom_coords, atom_features, atom_to_res_index = _finalize_atom_chunks(
+        atom_coords_chunks, original_center, path,
+        atom_feats_chunks, atom_to_res_chunks, enabled=extract_blind,
+    )
+    pocket_atom_coords, _, pocket_atom_to_res_index = _finalize_atom_chunks(
+        pocket_atom_coords_chunks, original_center, path,
+        None, pocket_atom_to_res_chunks, enabled=extract_pocket,
+    )
+    pdb_atom_coords, pdb_atom_features, pdb_atom_to_res_index = _finalize_atom_chunks(
+        pdb_atom_coords_chunks, original_center, path,
+        pdb_atom_feats_chunks, pdb_atom_to_res_chunks, enabled=extract_pocket,
+    )
+    hetatm_coords, hetatm_features, _ = _finalize_atom_chunks(
+        hetatm_coords_list, original_center, path,
+        hetatm_feats_list, enabled=include_hetatm and all_atoms, stack=True,
+    )
 
     return ReceptorData(
         ca_coords=ca_coords,
