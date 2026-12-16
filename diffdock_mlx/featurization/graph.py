@@ -36,7 +36,7 @@ Edge Direction Conventions (CRITICAL — Verified Against ``gcorso/DiffDock@v1.1
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from scipy.spatial import cKDTree
@@ -394,28 +394,15 @@ def pad_edges_to_bucket(
     if as_mlx:
         import mlx.core as mx
 
-        return PaddedEdges(
-            edge_src=mx.array(padded_src),
-            edge_dst=mx.array(padded_dst),
-            edge_dst_gather=mx.array(padded_dst_gather),
-            edge_vec=mx.array(padded_vec),
-            edge_dist=mx.array(padded_dist),
-            edge_mask=mx.array(edge_mask),
-            edge_attr=mx.array(padded_attr) if padded_attr is not None else None,
-            num_real_edges=num_real,
-            bucket_size=target_bucket,
-            n_src=n_src,
-            n_dst=n_dst,
-        )
-
+    conv = mx.array if as_mlx else (lambda a: a)
     return PaddedEdges(
-        edge_src=padded_src,
-        edge_dst=padded_dst,
-        edge_dst_gather=padded_dst_gather,
-        edge_vec=padded_vec,
-        edge_dist=padded_dist,
-        edge_mask=edge_mask,
-        edge_attr=padded_attr,
+        edge_src=conv(padded_src),
+        edge_dst=conv(padded_dst),
+        edge_dst_gather=conv(padded_dst_gather),
+        edge_vec=conv(padded_vec),
+        edge_dist=conv(padded_dist),
+        edge_mask=conv(edge_mask),
+        edge_attr=conv(padded_attr) if padded_attr is not None else None,
         num_real_edges=num_real,
         bucket_size=target_bucket,
         n_src=n_src,
@@ -467,6 +454,95 @@ def pad_diffdock_edges(
     )
 
 
+def _validate_flow(flow: str) -> None:
+    """Validate neighbor-graph edge flow direction.
+
+    :param flow: Edge direction string (``'source_to_target'`` or ``'target_to_source'``).
+    :raises ValueError: If ``flow`` is not a supported edge direction.
+    """
+    if flow not in ("source_to_target", "target_to_source"):
+        raise ValueError(
+            f"flow must be 'source_to_target' or 'target_to_source', got {flow!r}"
+        )
+
+
+def _pack_edges(
+    rows_list: list[np.ndarray],
+    cols_list: list[np.ndarray],
+    flow: str = "target_to_source",
+) -> np.ndarray:
+    """Concatenate per-query ``(query_i, neighbor_j)`` edge lists into ``(2, E)`` ``int64``.
+
+    :param rows_list: Per-query repeated query-index arrays.
+    :param cols_list: Per-query neighbor-index arrays aligned with ``rows_list``.
+    :param flow: ``'source_to_target'`` returns ``[neighbor_j, query_i]``;
+        ``'target_to_source'`` (default) returns ``[query_i, neighbor_j]``.
+    :return: Packed ``edge_index`` of shape ``(2, E)``, ``int64``.
+    :raises ValueError: If ``flow`` is invalid.
+    """
+    _validate_flow(flow)
+    if not rows_list:
+        return np.zeros((2, 0), dtype=np.int64)
+    row = np.concatenate(rows_list, axis=0)
+    col = np.concatenate(cols_list, axis=0)
+    if flow == "source_to_target":
+        return np.stack([col, row], axis=0)
+    return np.stack([row, col], axis=0)
+
+
+def _radius_search(
+    x: np.ndarray,
+    y: np.ndarray,
+    r: float,
+    *,
+    exclude_self: bool = False,
+    max_num_neighbors: int = 32,
+    flow: str = "target_to_source",
+) -> np.ndarray:
+    """Shared ``float32`` CPU ``cKDTree`` radius search for ``radius_graph`` and ``radius``.
+
+    :param x: Sender 3D coordinates, shape ``(N_x, 3)``.
+    :param y: Query 3D coordinates, shape ``(N_y, 3)``.
+    :param r: Strict cutoff radius in Ångströms (``dist_f32 < r``).
+    :param exclude_self: Exclude self-edges (``neighbor_j == query_i``) when ``True``.
+    :param max_num_neighbors: Maximum neighbors retained per query point.
+    :param flow: Edge direction (``'source_to_target'`` or ``'target_to_source'``).
+    :return: ``edge_index`` of shape ``(2, E)``, ``int64``.
+    :raises ValueError: If ``flow`` is invalid.
+    """
+    _validate_flow(flow)
+    x_coords = np.asarray(x, dtype=np.float32)
+    y_coords = x_coords if y is x else np.asarray(y, dtype=np.float32)
+    if x_coords.shape[0] == 0 or y_coords.shape[0] == 0 or max_num_neighbors <= 0 or r <= 0.0:
+        return np.zeros((2, 0), dtype=np.int64)
+
+    tree = cKDTree(x_coords)
+    # Query with tiny float32 margin, then filter strictly `dist_f32 < r`.
+    ball_lists = tree.query_ball_point(y_coords, float(r) * (1.0 + 1e-6))
+    r_f32 = np.float32(r)
+
+    rows_list: list[np.ndarray] = []
+    cols_list: list[np.ndarray] = []
+    for i, raw_nbrs in enumerate(ball_lists):
+        if not raw_nbrs:
+            continue
+        cand = np.asarray(raw_nbrs, dtype=np.int64)
+        if exclude_self:
+            cand = cand[cand != i]
+            if cand.size == 0:
+                continue
+        dists = np.linalg.norm(x_coords[cand] - y_coords[i], axis=-1).astype(np.float32)
+        keep = dists < r_f32
+        cand, dists = cand[keep], dists[keep]
+        if cand.size == 0:
+            continue
+        nbrs = cand[np.lexsort((cand, dists))[:max_num_neighbors]]
+        rows_list.append(np.full((nbrs.size,), i, dtype=np.int64))
+        cols_list.append(nbrs)
+
+    return _pack_edges(rows_list, cols_list, flow)
+
+
 def knn_graph(
     pos: np.ndarray,
     k: int,
@@ -486,8 +562,7 @@ def knn_graph(
         ``(distance, node_index)`` tie-breaking.
     :raises ValueError: If ``flow`` is not ``'source_to_target'`` or ``'target_to_source'``.
     """
-    if flow not in ("source_to_target", "target_to_source"):
-        raise ValueError(f"flow must be 'source_to_target' or 'target_to_source', got {flow!r}")
+    _validate_flow(flow)
 
     coords = np.asarray(pos, dtype=np.float32)
     n = int(coords.shape[0])
@@ -525,11 +600,7 @@ def knn_graph(
         rows_list.append(np.full((nbrs.shape[0],), i, dtype=np.int64))
         cols_list.append(nbrs)
 
-    row = np.concatenate(rows_list, axis=0)
-    col = np.concatenate(cols_list, axis=0)
-    if flow == "source_to_target":
-        return np.stack([col, row], axis=0)
-    return np.stack([row, col], axis=0)
+    return _pack_edges(rows_list, cols_list, flow)
 
 
 def radius_graph(
@@ -555,46 +626,9 @@ def radius_graph(
     :return: ``edge_index`` of shape ``(2, E)``, ``int64``.
     :raises ValueError: If ``flow`` is not ``'source_to_target'`` or ``'target_to_source'``.
     """
-    if flow not in ("source_to_target", "target_to_source"):
-        raise ValueError(f"flow must be 'source_to_target' or 'target_to_source', got {flow!r}")
-
-    coords = np.asarray(pos, dtype=np.float32)
-    n = int(coords.shape[0])
-    if n == 0 or max_num_neighbors <= 0 or r <= 0.0:
-        return np.zeros((2, 0), dtype=np.int64)
-
-    tree = cKDTree(coords)
-    # Query with tiny float32 margin, then filter strictly `dist_f32 < r`.
-    query_r = float(r) * (1.0 + 1e-6)
-    ball_lists = tree.query_ball_point(coords, query_r)
-    r_f32 = np.float32(r)
-
-    rows_list: list[np.ndarray] = []
-    cols_list: list[np.ndarray] = []
-    for i, raw_nbrs in enumerate(ball_lists):
-        cand = np.asarray(raw_nbrs, dtype=np.int64)
-        if not loop:
-            cand = cand[cand != i]
-        if cand.size > 0:
-            dists = np.linalg.norm(coords[cand] - coords[i], axis=-1).astype(np.float32)
-            cand = cand[dists < r_f32]
-            dists = dists[dists < r_f32]
-            if cand.size > 0:
-                order = np.lexsort((cand, dists))[:max_num_neighbors]
-                cand = cand[order]
-
-        if cand.size > 0:
-            rows_list.append(np.full((cand.size,), i, dtype=np.int64))
-            cols_list.append(cand)
-
-    if not rows_list:
-        return np.zeros((2, 0), dtype=np.int64)
-
-    row = np.concatenate(rows_list, axis=0)
-    col = np.concatenate(cols_list, axis=0)
-    if flow == "source_to_target":
-        return np.stack([col, row], axis=0)
-    return np.stack([row, col], axis=0)
+    return _radius_search(
+        pos, pos, r, exclude_self=not loop, max_num_neighbors=max_num_neighbors, flow=flow
+    )
 
 
 def radius(
@@ -618,38 +652,8 @@ def radius(
     :return: ``edge_index`` of shape ``(2, E)``, ``int64`` with ``row 0 = y_idx`` (receiver)
         and ``row 1 = x_idx`` (sender).
     """
-    x_coords = np.asarray(x, dtype=np.float32)
-    y_coords = np.asarray(y, dtype=np.float32)
-    if x_coords.shape[0] == 0 or y_coords.shape[0] == 0 or max_num_neighbors <= 0 or r <= 0.0:
-        return np.zeros((2, 0), dtype=np.int64)
-
-    tree = cKDTree(x_coords)
-    query_r = float(r) * (1.0 + 1e-6)
-    ball_lists = tree.query_ball_point(y_coords, query_r)
-    r_f32 = np.float32(r)
-
-    rows_list: list[np.ndarray] = []
-    cols_list: list[np.ndarray] = []
-    for i, raw_nbrs in enumerate(ball_lists):
-        if not raw_nbrs:
-            continue
-        cand = np.asarray(raw_nbrs, dtype=np.int64)
-        dists = np.linalg.norm(x_coords[cand] - y_coords[i], axis=-1).astype(np.float32)
-        keep = dists < r_f32
-        cand = cand[keep]
-        dists = dists[keep]
-        if cand.size == 0:
-            continue
-        order = np.lexsort((cand, dists))[:max_num_neighbors]
-        nbrs = cand[order]
-        rows_list.append(np.full((nbrs.size,), i, dtype=np.int64))
-        cols_list.append(nbrs)
-
-    if not rows_list:
-        return np.zeros((2, 0), dtype=np.int64)
-    return np.stack(
-        [np.concatenate(rows_list, axis=0), np.concatenate(cols_list, axis=0)],
-        axis=0,
+    return _radius_search(
+        x, y, r, exclude_self=False, max_num_neighbors=max_num_neighbors, flow="target_to_source"
     )
 
 
@@ -747,12 +751,7 @@ def _build_radius_rec_edges(
                 src_list.append(np.full((cand.size,), i, dtype=np.int64))
                 dst_list.append(cand.astype(np.int64))
 
-    if not src_list:
-        return np.zeros((2, 0), dtype=np.int64)
-    return np.stack(
-        [np.concatenate(src_list, axis=0), np.concatenate(dst_list, axis=0)],
-        axis=0,
-    )
+    return _pack_edges(src_list, dst_list, "target_to_source")
 
 
 def _resolve_receptor_atoms(
@@ -949,86 +948,52 @@ def crop_beyond(
             residues_to_keep[start:end] = np.any(dist_sq < cutoff_sq, axis=1)
 
     all_kept = bool(np.all(residues_to_keep))
-
     if all_kept:
-        if not all_atoms:
-            return CroppedReceptor(
-                ca_coords=rec_f32,
-                residue_features=receptor.residue_features,
-                rec_edge_index=receptor_graph.rec_edge_index,
-                residues_to_keep=residues_to_keep,
-                all_residues_kept=True,
-            )
+        kept_ca, kept_res_feats, kept_rec_edges = (
+            rec_f32, receptor.residue_features, receptor_graph.rec_edge_index
+        )
+    else:
+        kept_ca = rec_f32[residues_to_keep]
+        kept_res_feats = receptor.residue_features[residues_to_keep]
+        kept_rec_edges = subgraph_relabel(receptor_graph.rec_edge_index, residues_to_keep)
+
+    atom_coords = atom_features = atom_to_res_index = None
+    atom_edge_index = atom_rec_edge_index = None
+    if all_atoms:
         atom_coords, atom_features, atom_to_res_index = _resolve_receptor_atoms(
             receptor, require_features=True, require_to_res=True
         )
         assert atom_features is not None and atom_to_res_index is not None
-        if (
-            receptor_graph.atom_edge_index is None
-            or receptor_graph.atom_rec_edge_index is None
-        ):
+        if receptor_graph.atom_edge_index is None or receptor_graph.atom_rec_edge_index is None:
             raise ValueError(
-                "crop_beyond(all_atoms=True) requires ReceptorGraph built from all-atom ReceptorData"
+                "crop_beyond(all_atoms=True) requires ReceptorGraph built "
+                "from all-atom ReceptorData"
             )
-        return CroppedReceptor(
-            ca_coords=rec_f32,
-            residue_features=receptor.residue_features,
-            rec_edge_index=receptor_graph.rec_edge_index,
-            residues_to_keep=residues_to_keep,
-            all_residues_kept=True,
-            atom_coords=atom_coords,
-            atom_features=atom_features,
-            atom_to_res_index=atom_to_res_index,
-            atom_edge_index=receptor_graph.atom_edge_index,
-            atom_rec_edge_index=receptor_graph.atom_rec_edge_index,
-        )
-
-    kept_ca = rec_f32[residues_to_keep]
-    kept_res_feats = receptor.residue_features[residues_to_keep]
-    kept_rec_edges = subgraph_relabel(receptor_graph.rec_edge_index, residues_to_keep)
-
-    if not all_atoms:
-        return CroppedReceptor(
-            ca_coords=kept_ca,
-            residue_features=kept_res_feats,
-            rec_edge_index=kept_rec_edges,
-            residues_to_keep=residues_to_keep,
-            all_residues_kept=False,
-        )
-
-    atom_coords, atom_features, _ = _resolve_receptor_atoms(
-        receptor, require_features=True, require_to_res=True
-    )
-    assert atom_features is not None
-    if (
-        receptor_graph.atom_edge_index is None
-        or receptor_graph.atom_rec_edge_index is None
-    ):
-        raise ValueError(
-            "crop_beyond(all_atoms=True) requires ReceptorGraph built from all-atom ReceptorData"
-        )
-
-    atom_to_res = receptor_graph.atom_rec_edge_index[1]
-    atoms_to_keep = residues_to_keep[atom_to_res]
-    rec_remapper = np.cumsum(residues_to_keep.astype(np.int64)) - 1
-    new_atom_to_res = rec_remapper[atom_to_res][atoms_to_keep]
-    new_atom_rec_edges = np.stack(
-        [np.arange(new_atom_to_res.shape[0], dtype=np.int64), new_atom_to_res],
-        axis=0,
-    )
-    new_atom_edges = subgraph_relabel(receptor_graph.atom_edge_index, atoms_to_keep)
+        if all_kept:
+            atom_edge_index = receptor_graph.atom_edge_index
+            atom_rec_edge_index = receptor_graph.atom_rec_edge_index
+        else:
+            atom_to_res = receptor_graph.atom_rec_edge_index[1]
+            atoms_to_keep = residues_to_keep[atom_to_res]
+            rec_remapper = np.cumsum(residues_to_keep.astype(np.int64)) - 1
+            atom_to_res_index = rec_remapper[atom_to_res][atoms_to_keep]
+            atom_rec_edge_index = np.stack(
+                [np.arange(atom_to_res_index.shape[0], dtype=np.int64), atom_to_res_index], axis=0
+            )
+            atom_edge_index = subgraph_relabel(receptor_graph.atom_edge_index, atoms_to_keep)
+            atom_coords, atom_features = atom_coords[atoms_to_keep], atom_features[atoms_to_keep]
 
     return CroppedReceptor(
         ca_coords=kept_ca,
         residue_features=kept_res_feats,
         rec_edge_index=kept_rec_edges,
         residues_to_keep=residues_to_keep,
-        all_residues_kept=False,
-        atom_coords=atom_coords[atoms_to_keep],
-        atom_features=atom_features[atoms_to_keep],
-        atom_to_res_index=new_atom_to_res,
-        atom_edge_index=new_atom_edges,
-        atom_rec_edge_index=new_atom_rec_edges,
+        all_residues_kept=all_kept,
+        atom_coords=atom_coords,
+        atom_features=atom_features,
+        atom_to_res_index=atom_to_res_index,
+        atom_edge_index=atom_edge_index,
+        atom_rec_edge_index=atom_rec_edge_index,
     )
 
 
@@ -1104,6 +1069,153 @@ def build_torsion_bond_graph(
     return tor_bonds, tor_bond_pos, tor_edge_index
 
 
+def _prepare_step_receptor(
+    lig_pos: np.ndarray,
+    receptor: ReceptorData,
+    receptor_graph: ReceptorGraph,
+    tr_sigma: float,
+    *,
+    cross_cutoff_weight: float,
+    crop_beyond_cutoff: float | None,
+    all_atoms: bool,
+    caller: str,
+) -> CroppedReceptor:
+    """Validate and optionally crop receptor arrays for a step-graph builder.
+
+    :param lig_pos: Ligand heavy-atom coordinates, shape ``(N_lig, 3)``.
+    :param receptor: Parsed or pocket-cropped ``ReceptorData``.
+    :param receptor_graph: Static ``ReceptorGraph`` built from ``receptor``.
+    :param tr_sigma: Current translational noise level ``sigma_tr``.
+    :param cross_cutoff_weight: Multiplier on ``tr_sigma`` for dynamic crop cutoff.
+    :param crop_beyond_cutoff: Optional dynamic receptor cropping bias in Ångströms, or ``None``.
+    :param all_atoms: Validate and include all-atom receptor arrays when ``True``.
+    :param caller: Public caller name used in ``ValueError`` diagnostics.
+    :return: ``CroppedReceptor`` holding active residue (and optional atom) arrays.
+    :raises ValueError: If ``all_atoms=True`` and receptor/graph all-atom data is missing.
+    """
+    if all_atoms:
+        if not receptor.all_atoms:
+            raise ValueError(f"{caller} requires ReceptorData parsed with all_atoms=True")
+        if receptor_graph.atom_edge_index is None or receptor_graph.atom_rec_edge_index is None:
+            raise ValueError(
+                f"{caller} requires ReceptorGraph built from an all_atoms ReceptorData"
+            )
+
+    if crop_beyond_cutoff is not None:
+        crop_cutoff = float(tr_sigma) * float(cross_cutoff_weight) + float(crop_beyond_cutoff)
+        return crop_beyond(lig_pos, receptor, receptor_graph, crop_cutoff, all_atoms=all_atoms)
+
+    atom_coords, atom_feats, atom_to_res = (
+        _resolve_receptor_atoms(receptor, require_features=True, require_to_res=False)
+        if all_atoms
+        else (None, None, None)
+    )
+    return CroppedReceptor(
+        ca_coords=receptor.ca_coords,
+        residue_features=receptor.residue_features,
+        rec_edge_index=receptor_graph.rec_edge_index,
+        residues_to_keep=np.ones((receptor.num_residues,), dtype=bool),
+        all_residues_kept=True,
+        atom_coords=atom_coords,
+        atom_features=atom_feats,
+        atom_to_res_index=atom_to_res,
+        atom_edge_index=receptor_graph.atom_edge_index if all_atoms else None,
+        atom_rec_edge_index=receptor_graph.atom_rec_edge_index if all_atoms else None,
+    )
+
+
+def _build_step_graph_parts(
+    ligand: LigandData,
+    receptor: ReceptorData,
+    receptor_graph: ReceptorGraph,
+    lig_pos: np.ndarray,
+    tr_sigma: float,
+    *,
+    lig_max_radius: float,
+    dynamic_max_cross: bool,
+    cross_max_distance: float,
+    cross_cutoff_weight: float,
+    cross_cutoff_bias: float,
+    crop_beyond_cutoff: float | None,
+    max_lig_radius_neighbors: int,
+    max_cross_neighbors: int,
+    all_atoms: bool,
+    include_torsion: bool,
+    caller: str,
+    max_tor_neighbors: int = 32,
+) -> dict[str, Any]:
+    """Build shared graph arrays for score, confidence, and all-atom step builders.
+
+    :param ligand: Featurized ``LigandData``.
+    :param receptor: Parsed or pocket-cropped ``ReceptorData``.
+    :param receptor_graph: Static ``ReceptorGraph`` built from ``receptor``.
+    :param lig_pos: Ligand heavy-atom coordinates, shape ``(N_lig, 3)``.
+    :param tr_sigma: Current translational noise level ``sigma_tr``.
+    :param lig_max_radius: Cutoff radius in Ångströms for ``lig``, ``la``, and torsion edges.
+    :param dynamic_max_cross: Use dynamic ``tr_sigma`` cutoff for ``lr`` edges when ``True``.
+    :param cross_max_distance: Static fallback ``lr`` cutoff in Ångströms.
+    :param cross_cutoff_weight: Multiplier on ``tr_sigma`` for dynamic cross/crop cutoffs.
+    :param cross_cutoff_bias: Additive bias in Ångströms for dynamic ``lr`` cross cutoff.
+    :param crop_beyond_cutoff: Optional dynamic receptor cropping bias in Ångströms.
+    :param max_lig_radius_neighbors: Maximum radius neighbors per ligand atom.
+    :param max_cross_neighbors: Maximum neighbors per ligand atom for ``lr`` / ``la`` searches.
+    :param all_atoms: Include receptor heavy-atom arrays and ``la``/``ar`` edges when ``True``.
+    :param include_torsion: Include rotatable-bond neighborhood arrays when ``True``.
+    :param caller: Public builder name for validation error messages.
+    :param max_tor_neighbors: Maximum ligand atom neighbors per rotatable bond midpoint.
+    :return: Field mapping ready to unpack into the target step-graph dataclass.
+    :raises ValueError: If ``all_atoms=True`` and all-atom receptor/graph data is missing.
+    """
+    step_rec = _prepare_step_receptor(
+        lig_pos, receptor, receptor_graph, tr_sigma,
+        cross_cutoff_weight=cross_cutoff_weight, crop_beyond_cutoff=crop_beyond_cutoff,
+        all_atoms=all_atoms, caller=caller,
+    )
+    pos_f32 = np.asarray(lig_pos, dtype=np.float32)
+    lig_edge_index, lig_edge_attr = build_ligand_dynamic_edges(
+        ligand, pos_f32,
+        lig_max_radius=lig_max_radius, max_lig_radius_neighbors=max_lig_radius_neighbors,
+    )
+    cross_cutoff = compute_cross_cutoff(
+        tr_sigma, dynamic_max_cross=dynamic_max_cross, cross_max_distance=cross_max_distance,
+        cross_cutoff_weight=cross_cutoff_weight, cross_cutoff_bias=cross_cutoff_bias,
+    )
+    lr_edge_index = radius(
+        x=step_rec.ca_coords, y=pos_f32, r=cross_cutoff, max_num_neighbors=max_cross_neighbors,
+    )
+    parts: dict[str, Any] = {
+        "lig_pos": pos_f32,
+        "rec_pos": step_rec.ca_coords,
+        "rec_residue_features": step_rec.residue_features,
+        "residues_to_keep": step_rec.residues_to_keep,
+        "all_residues_kept": step_rec.all_residues_kept,
+        "lig_edge_index": lig_edge_index,
+        "lig_edge_attr": lig_edge_attr,
+        "rec_edge_index": step_rec.rec_edge_index,
+        "lr_edge_index": lr_edge_index,
+        "cross_cutoff": cross_cutoff,
+    }
+    if all_atoms:
+        assert step_rec.atom_coords is not None and step_rec.atom_features is not None
+        assert step_rec.atom_edge_index is not None and step_rec.atom_rec_edge_index is not None
+        parts.update(
+            atom_pos=step_rec.atom_coords,
+            atom_features=step_rec.atom_features,
+            atom_edge_index=step_rec.atom_edge_index,
+            la_edge_index=radius(
+                x=step_rec.atom_coords, y=pos_f32,
+                r=lig_max_radius, max_num_neighbors=max_cross_neighbors,
+            ),
+            ar_edge_index=step_rec.atom_rec_edge_index,
+        )
+    if include_torsion:
+        tor_bonds, tor_bond_pos, tor_edge_index = build_torsion_bond_graph(
+            ligand, pos_f32, lig_max_radius=lig_max_radius, max_tor_neighbors=max_tor_neighbors,
+        )
+        parts.update(tor_bonds=tor_bonds, tor_bond_pos=tor_bond_pos, tor_edge_index=tor_edge_index)
+    return parts
+
+
 def build_score_graph(
     ligand: LigandData,
     receptor: ReceptorData,
@@ -1128,69 +1240,16 @@ def build_score_graph(
     ``lig-lig`` (covalent + radius), ``lr`` cross-edges, and torsion bond neighborhood
     edges.
     """
-    pos_f32 = np.asarray(lig_pos, dtype=np.float32)
-
-    if crop_beyond_cutoff is not None:
-        crop_cutoff = (
-            float(tr_sigma) * float(cross_cutoff_weight) + float(crop_beyond_cutoff)
-        )
-        cropped = crop_beyond(
-            pos_f32, receptor, receptor_graph, crop_cutoff, all_atoms=False
-        )
-        rec_pos = cropped.ca_coords
-        rec_feats = cropped.residue_features
-        rec_edges = cropped.rec_edge_index
-        residues_to_keep = cropped.residues_to_keep
-        all_residues_kept = cropped.all_residues_kept
-    else:
-        rec_pos = receptor.ca_coords
-        rec_feats = receptor.residue_features
-        rec_edges = receptor_graph.rec_edge_index
-        residues_to_keep = np.ones((receptor.num_residues,), dtype=bool)
-        all_residues_kept = True
-
-    lig_edge_index, lig_edge_attr = build_ligand_dynamic_edges(
-        ligand,
-        pos_f32,
-        lig_max_radius=lig_max_radius,
-        max_lig_radius_neighbors=max_lig_radius_neighbors,
-    )
-
-    cross_cutoff = compute_cross_cutoff(
-        tr_sigma,
-        dynamic_max_cross=dynamic_max_cross,
-        cross_max_distance=cross_max_distance,
-        cross_cutoff_weight=cross_cutoff_weight,
-        cross_cutoff_bias=cross_cutoff_bias,
-    )
-    lr_edge_index = radius(
-        x=rec_pos,
-        y=pos_f32,
-        r=cross_cutoff,
-        max_num_neighbors=max_cross_neighbors,
-    )
-
-    tor_bonds, tor_bond_pos, tor_edge_index = build_torsion_bond_graph(
-        ligand,
-        pos_f32,
-        lig_max_radius=lig_max_radius,
-        max_tor_neighbors=max_tor_neighbors,
-    )
-
     return ScoreStepGraph(
-        lig_pos=pos_f32,
-        rec_pos=rec_pos,
-        rec_residue_features=rec_feats,
-        residues_to_keep=residues_to_keep,
-        all_residues_kept=all_residues_kept,
-        lig_edge_index=lig_edge_index,
-        lig_edge_attr=lig_edge_attr,
-        rec_edge_index=rec_edges,
-        lr_edge_index=lr_edge_index,
-        tor_bonds=tor_bonds,
-        tor_bond_pos=tor_bond_pos,
-        tor_edge_index=tor_edge_index,
-        cross_cutoff=cross_cutoff,
+        **_build_step_graph_parts(
+            ligand, receptor, receptor_graph, lig_pos, tr_sigma,
+            lig_max_radius=lig_max_radius, dynamic_max_cross=dynamic_max_cross,
+            cross_max_distance=cross_max_distance, cross_cutoff_weight=cross_cutoff_weight,
+            cross_cutoff_bias=cross_cutoff_bias, crop_beyond_cutoff=crop_beyond_cutoff,
+            max_lig_radius_neighbors=max_lig_radius_neighbors,
+            max_cross_neighbors=max_cross_neighbors, all_atoms=False, include_torsion=True,
+            caller="build_score_graph", max_tor_neighbors=max_tor_neighbors,
+        )
     )
 
 
@@ -1219,101 +1278,18 @@ def build_confidence_graph(
       ``5.0 Å``, while keeping all receptor residues/atoms when ``crop_beyond_cutoff``
       is ``None`` (default, matching ``confidence_model/model_parameters.yml``).
     - Also supports optional ``crop_beyond_cutoff`` (e.g., ``20.0``) if configured by a
-      custom user checkpoint.
+      custom user checkpoint (cropping at ``tr_sigma * cross_cutoff_weight + crop_beyond_cutoff``).
     """
-    if not receptor.all_atoms:
-        raise ValueError(
-            "build_confidence_graph requires ReceptorData parsed with all_atoms=True"
-        )
-    if (
-        receptor_graph.atom_edge_index is None
-        or receptor_graph.atom_rec_edge_index is None
-    ):
-        raise ValueError(
-            "build_confidence_graph requires ReceptorGraph built from an all_atoms ReceptorData"
-        )
-
-    pos_f32 = np.asarray(lig_pos, dtype=np.float32)
-
-    if crop_beyond_cutoff is not None:
-        cropped = crop_beyond(
-            pos_f32,
-            receptor,
-            receptor_graph,
-            float(crop_beyond_cutoff),
-            all_atoms=True,
-        )
-        rec_pos = cropped.ca_coords
-        rec_feats = cropped.residue_features
-        rec_edges = cropped.rec_edge_index
-        assert cropped.atom_coords is not None
-        assert cropped.atom_features is not None
-        assert cropped.atom_edge_index is not None
-        assert cropped.atom_rec_edge_index is not None
-        atom_pos = cropped.atom_coords
-        atom_feats = cropped.atom_features
-        atom_edges = cropped.atom_edge_index
-        ar_edges = cropped.atom_rec_edge_index
-        residues_to_keep = cropped.residues_to_keep
-        all_residues_kept = cropped.all_residues_kept
-    else:
-        atom_pos, atom_feats_opt, _ = _resolve_receptor_atoms(
-            receptor, require_features=True, require_to_res=False
-        )
-        assert atom_feats_opt is not None
-        rec_pos = receptor.ca_coords
-        rec_feats = receptor.residue_features
-        rec_edges = receptor_graph.rec_edge_index
-        atom_feats = atom_feats_opt
-        atom_edges = receptor_graph.atom_edge_index
-        ar_edges = receptor_graph.atom_rec_edge_index
-        residues_to_keep = np.ones((receptor.num_residues,), dtype=bool)
-        all_residues_kept = True
-
-    lig_edge_index, lig_edge_attr = build_ligand_dynamic_edges(
-        ligand,
-        pos_f32,
-        lig_max_radius=lig_max_radius,
-        max_lig_radius_neighbors=max_lig_radius_neighbors,
-    )
-
-    cross_cutoff = compute_cross_cutoff(
-        tr_sigma,
-        dynamic_max_cross=dynamic_max_cross,
-        cross_max_distance=cross_max_distance,
-        cross_cutoff_weight=cross_cutoff_weight,
-        cross_cutoff_bias=cross_cutoff_bias,
-    )
-
-    lr_edge_index = radius(
-        x=rec_pos,
-        y=pos_f32,
-        r=cross_cutoff,
-        max_num_neighbors=max_cross_neighbors,
-    )
-    la_edge_index = radius(
-        x=atom_pos,
-        y=pos_f32,
-        r=lig_max_radius,
-        max_num_neighbors=max_cross_neighbors,
-    )
-
     return ConfidenceGraph(
-        lig_pos=pos_f32,
-        rec_pos=rec_pos,
-        rec_residue_features=rec_feats,
-        atom_pos=atom_pos,
-        atom_features=atom_feats,
-        residues_to_keep=residues_to_keep,
-        all_residues_kept=all_residues_kept,
-        lig_edge_index=lig_edge_index,
-        lig_edge_attr=lig_edge_attr,
-        rec_edge_index=rec_edges,
-        atom_edge_index=atom_edges,
-        lr_edge_index=lr_edge_index,
-        la_edge_index=la_edge_index,
-        ar_edge_index=ar_edges,
-        cross_cutoff=cross_cutoff,
+        **_build_step_graph_parts(
+            ligand, receptor, receptor_graph, lig_pos, tr_sigma,
+            lig_max_radius=lig_max_radius, dynamic_max_cross=dynamic_max_cross,
+            cross_max_distance=cross_max_distance, cross_cutoff_weight=cross_cutoff_weight,
+            cross_cutoff_bias=cross_cutoff_bias, crop_beyond_cutoff=crop_beyond_cutoff,
+            max_lig_radius_neighbors=max_lig_radius_neighbors,
+            max_cross_neighbors=max_cross_neighbors, all_atoms=True, include_torsion=False,
+            caller="build_confidence_graph",
+        )
     )
 
 
@@ -1375,108 +1351,16 @@ def build_all_atom_score_graph(
         torsion bond graph arrays.
     :raises ValueError: If ``receptor`` or ``receptor_graph`` lacks all-atom data.
     """
-    if not receptor.all_atoms:
-        raise ValueError(
-            "build_all_atom_score_graph requires ReceptorData parsed with all_atoms=True"
-        )
-    if (
-        receptor_graph.atom_edge_index is None
-        or receptor_graph.atom_rec_edge_index is None
-    ):
-        raise ValueError(
-            "build_all_atom_score_graph requires ReceptorGraph built from an all_atoms ReceptorData"
-        )
-
-    pos_f32 = np.asarray(lig_pos, dtype=np.float32)
-
-    if crop_beyond_cutoff is not None:
-        crop_cutoff = (
-            float(tr_sigma) * float(cross_cutoff_weight) + float(crop_beyond_cutoff)
-        )
-        cropped = crop_beyond(
-            pos_f32, receptor, receptor_graph, crop_cutoff, all_atoms=True
-        )
-        rec_pos = cropped.ca_coords
-        rec_feats = cropped.residue_features
-        rec_edges = cropped.rec_edge_index
-        assert cropped.atom_coords is not None
-        assert cropped.atom_features is not None
-        assert cropped.atom_edge_index is not None
-        assert cropped.atom_rec_edge_index is not None
-        atom_pos = cropped.atom_coords
-        atom_feats = cropped.atom_features
-        atom_edges = cropped.atom_edge_index
-        ar_edges = cropped.atom_rec_edge_index
-        residues_to_keep = cropped.residues_to_keep
-        all_residues_kept = cropped.all_residues_kept
-    else:
-        atom_pos, atom_feats_opt, _ = _resolve_receptor_atoms(
-            receptor, require_features=True, require_to_res=False
-        )
-        assert atom_feats_opt is not None
-        rec_pos = receptor.ca_coords
-        rec_feats = receptor.residue_features
-        rec_edges = receptor_graph.rec_edge_index
-        atom_feats = atom_feats_opt
-        atom_edges = receptor_graph.atom_edge_index
-        ar_edges = receptor_graph.atom_rec_edge_index
-        residues_to_keep = np.ones((receptor.num_residues,), dtype=bool)
-        all_residues_kept = True
-
-    lig_edge_index, lig_edge_attr = build_ligand_dynamic_edges(
-        ligand,
-        pos_f32,
-        lig_max_radius=lig_max_radius,
-        max_lig_radius_neighbors=max_lig_radius_neighbors,
-    )
-
-    cross_cutoff = compute_cross_cutoff(
-        tr_sigma,
-        dynamic_max_cross=dynamic_max_cross,
-        cross_max_distance=cross_max_distance,
-        cross_cutoff_weight=cross_cutoff_weight,
-        cross_cutoff_bias=cross_cutoff_bias,
-    )
-
-    lr_edge_index = radius(
-        x=rec_pos,
-        y=pos_f32,
-        r=cross_cutoff,
-        max_num_neighbors=max_cross_neighbors,
-    )
-    la_edge_index = radius(
-        x=atom_pos,
-        y=pos_f32,
-        r=lig_max_radius,
-        max_num_neighbors=max_cross_neighbors,
-    )
-
-    tor_bonds, tor_bond_pos, tor_edge_index = build_torsion_bond_graph(
-        ligand,
-        pos_f32,
-        lig_max_radius=lig_max_radius,
-        max_tor_neighbors=max_tor_neighbors,
-    )
-
     return AllAtomScoreStepGraph(
-        lig_pos=pos_f32,
-        rec_pos=rec_pos,
-        rec_residue_features=rec_feats,
-        atom_pos=atom_pos,
-        atom_features=atom_feats,
-        residues_to_keep=residues_to_keep,
-        all_residues_kept=all_residues_kept,
-        lig_edge_index=lig_edge_index,
-        lig_edge_attr=lig_edge_attr,
-        rec_edge_index=rec_edges,
-        atom_edge_index=atom_edges,
-        lr_edge_index=lr_edge_index,
-        la_edge_index=la_edge_index,
-        ar_edge_index=ar_edges,
-        tor_bonds=tor_bonds,
-        tor_bond_pos=tor_bond_pos,
-        tor_edge_index=tor_edge_index,
-        cross_cutoff=cross_cutoff,
+        **_build_step_graph_parts(
+            ligand, receptor, receptor_graph, lig_pos, tr_sigma,
+            lig_max_radius=lig_max_radius, dynamic_max_cross=dynamic_max_cross,
+            cross_max_distance=cross_max_distance, cross_cutoff_weight=cross_cutoff_weight,
+            cross_cutoff_bias=cross_cutoff_bias, crop_beyond_cutoff=crop_beyond_cutoff,
+            max_lig_radius_neighbors=max_lig_radius_neighbors,
+            max_cross_neighbors=max_cross_neighbors, all_atoms=True, include_torsion=True,
+            caller="build_all_atom_score_graph", max_tor_neighbors=max_tor_neighbors,
+        )
     )
 
 

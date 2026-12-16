@@ -270,16 +270,15 @@ class ReceptorData:
         return self.atom_coords is not None or self.pdb_atom_coords is not None
 
 
-def _pick_atom(residue: Any, atom_name: str) -> Any | None:
-    """Select an atom matching upstream ProDy default ``altloc=' A'`` behavior.
+def _resolve_atom(atom: Any) -> Any | None:
+    """Resolve a BioPython atom or ``DisorderedAtom`` to its primary altloc child.
 
-    For disordered atoms, prefers blank altloc ``' '``, then ``'A'``, then BioPython's
-    selected child. For non-disordered atoms, ignores alternate conformations other
-    than ``' '`` and ``'A'`` (matching ProDy's ``which_altlocs = ' A'``).
+    Prefers blank altloc ``' '``, then ``'A'``, then BioPython's selected child,
+    ignoring non-disordered alternate conformations other than ``' '`` and ``'A'``.
+
+    :param atom: BioPython ``Atom`` or ``DisorderedAtom`` instance.
+    :return: Resolved BioPython ``Atom``, or ``None`` if excluded by altloc rules.
     """
-    if atom_name not in residue:
-        return None
-    atom = residue[atom_name]
     if atom.is_disordered():
         if " " in atom.child_dict:
             return atom.child_dict[" "]
@@ -289,6 +288,20 @@ def _pick_atom(residue: Any, atom_name: str) -> Any | None:
     if atom.get_altloc() not in (" ", "A"):
         return None
     return atom
+
+
+def _pick_atom(residue: Any, atom_name: str) -> Any | None:
+    """Select an atom matching upstream ProDy default ``altloc=' A'`` behavior.
+
+    Delegates altloc resolution to :func:`_resolve_atom`.
+
+    :param residue: BioPython ``Residue`` instance.
+    :param atom_name: Canonical PDB atom name (e.g. ``'CA'``, ``'CB'``).
+    :return: Resolved BioPython ``Atom``, or ``None`` if absent or excluded by altloc rules.
+    """
+    if atom_name not in residue:
+        return None
+    return _resolve_atom(residue[atom_name])
 
 
 def _resolve_residue(residue: Any) -> Any | None:
@@ -356,26 +369,6 @@ def _extract_atom_features_for_residue(
     if not rows:
         return np.zeros((0, 4), dtype=np.int64)
     return np.asarray(rows, dtype=np.int64)
-
-
-def _resolve_atom(atom: Any) -> Any | None:
-    """Resolve a BioPython atom or ``DisorderedAtom`` to its primary altloc child.
-
-    Prefers blank altloc ``' '``, then ``'A'``, then BioPython's selected child,
-    ignoring non-disordered alternate conformations other than ``' '`` and ``'A'``.
-
-    :param atom: BioPython ``Atom`` or ``DisorderedAtom`` instance.
-    :return: Resolved BioPython ``Atom``, or ``None`` if excluded by altloc rules.
-    """
-    if atom.is_disordered():
-        if " " in atom.child_dict:
-            return atom.child_dict[" "]
-        if "A" in atom.child_dict:
-            return atom.child_dict["A"]
-        return atom.selected_child
-    if atom.get_altloc() not in (" ", "A"):
-        return None
-    return atom
 
 
 def _featurize_pdb_atom(atom: Any, resname: str) -> tuple[list[int], int]:
@@ -1075,33 +1068,23 @@ def crop_receptor_to_pocket(
         np.float32
     )
 
-    if (
-        receptor.pocket_atom_coords is not None
-        and receptor.pocket_atom_to_res_index is not None
-        and receptor.pocket_atom_coords.shape[0] > 0
+    sel_pair: tuple[np.ndarray, np.ndarray] | None = None
+    for coords_opt, to_res_opt in (
+        (receptor.pocket_atom_coords, receptor.pocket_atom_to_res_index),
+        (receptor.atom_coords, receptor.atom_to_res_index),
     ):
-        raw_sel = (receptor.pocket_atom_coords + orig_center).astype(np.float32)
-        sel_to_res = receptor.pocket_atom_to_res_index
-        dists = np.linalg.norm(raw_sel - center_raw[None, :], axis=1)
+        if coords_opt is not None and to_res_opt is not None and coords_opt.shape[0] > 0:
+            sel_pair = (coords_opt, to_res_opt)
+            break
+
+    if sel_pair is not None:
+        raw_sel = (sel_pair[0] + orig_center).astype(np.float32)
         keep_res = np.zeros((receptor.num_residues,), dtype=bool)
-        atom_within = dists < cutoff
+        atom_within = np.linalg.norm(raw_sel - center_raw[None, :], axis=1) < cutoff
         if np.any(atom_within):
-            keep_res[sel_to_res[atom_within]] = True
-    elif (
-        receptor.atom_coords is not None
-        and receptor.atom_to_res_index is not None
-        and receptor.atom_coords.shape[0] > 0
-    ):
-        raw_sel = (receptor.atom_coords + orig_center).astype(np.float32)
-        sel_to_res = receptor.atom_to_res_index
-        dists = np.linalg.norm(raw_sel - center_raw[None, :], axis=1)
-        keep_res = np.zeros((receptor.num_residues,), dtype=bool)
-        atom_within = dists < cutoff
-        if np.any(atom_within):
-            keep_res[sel_to_res[atom_within]] = True
+            keep_res[sel_pair[1][atom_within]] = True
     else:
-        dists = np.linalg.norm(raw_ca - center_raw[None, :], axis=1)
-        keep_res = dists < cutoff
+        keep_res = np.linalg.norm(raw_ca - center_raw[None, :], axis=1) < cutoff
 
     num_kept = int(np.sum(keep_res))
     if num_kept == 0:
