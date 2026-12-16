@@ -14,7 +14,6 @@ poses in parallel with zero trilinear grid bias and zero coordinate movement.
 
 from __future__ import annotations
 
-import copy
 import tempfile
 import warnings
 from collections.abc import Sequence
@@ -24,9 +23,9 @@ from typing import Any
 
 import numpy as np
 from rdkit import Chem
-from rdkit.Geometry import Point3D
 
 from diffdock_mlx.config import VALID_VINA_SCORING_FUNCTIONS
+from diffdock_mlx.io.sdf import _build_mol_with_coords, _prepare_pose_template_and_center
 
 _VALID_SCORING_FUNCTIONS: frozenset[str] = frozenset(VALID_VINA_SCORING_FUNCTIONS)
 _MAX_BATCH_BOX_EXTENT_A: float = 300.0
@@ -160,6 +159,45 @@ def _prepare_receptor_pdbqt(
     return out_pdbqt
 
 
+def _prep_pose_ligand_pdbqt_str(
+    template_mol: Chem.Mol,
+    coords: np.ndarray,
+    pose_name: str,
+    *,
+    meeko_mod: Any | None = None,
+) -> str:
+    """
+    Build an in-memory Meeko ligand PDBQT string strictly at ``coords`` (zero disk I/O).
+
+    :param template_mol: Template RDKit molecule (deep-copied; never mutated in place).
+    :param coords: Uncentered 3D pose coordinates of shape ``(N_atoms, 3)``.
+    :param pose_name: Pose identifier included in validation and preparation errors.
+    :param meeko_mod: Optional pre-imported ``meeko`` module (lazily imported when ``None``).
+    :return: Prepared ligand PDBQT string.
+    :raises ValueError: If ``coords`` shape mismatches ``template_mol`` or contains non-finite values.
+    :raises RuntimeError: If ``meeko`` is not installed or PDBQT conversion fails.
+    """
+    mol_pose = _build_mol_with_coords(template_mol, coords, target_label=f"pose {pose_name!r}")
+    if any(atom.GetTotalNumHs(includeNeighbors=False) > 0 for atom in mol_pose.GetAtoms()):
+        mol_pose = Chem.AddHs(mol_pose, addCoords=True)
+
+    if meeko_mod is None:
+        try:
+            import meeko as meeko_mod
+        except ImportError as exc:
+            raise RuntimeError(
+                "meeko is required for ligand PDBQT preparation. Install with: pip install meeko"
+            ) from exc
+
+    mol_setups = meeko_mod.MoleculePreparation(rigid_macrocycles=True).prepare(mol_pose)
+    if not mol_setups:
+        raise RuntimeError(f"Meeko produced no setups for {pose_name!r}")
+    pdbqt_str, is_ok, err_msg = meeko_mod.PDBQTWriterLegacy.write_string(mol_setups[0])
+    if not is_ok:
+        raise RuntimeError(f"Meeko PDBQT conversion failed for {pose_name!r}: {err_msg}")
+    return str(pdbqt_str)
+
+
 def _prep_pose_ligand_model(
     template_mol: Chem.Mol,
     coords: np.ndarray,
@@ -168,33 +206,19 @@ def _prep_pose_ligand_model(
     meeko_mod: Any,
     parse_ligand_pdbqt_fn: Any,
 ) -> Any:
-    """Build an in-memory ``vina_metal`` ``LigandModel`` strictly at ``coords`` (zero disk I/O)."""
-    n_atoms = template_mol.GetNumAtoms()
-    if coords.shape != (n_atoms, 3):
-        raise ValueError(
-            f"Pose coordinates shape {coords.shape} does not match template atom count ({n_atoms}, 3)"
-        )
-    if not np.isfinite(coords).all():
-        raise ValueError(f"Non-finite coordinates encountered for pose {pose_name!r}")
+    """
+    Build an in-memory ``vina_metal`` ``LigandModel`` strictly at ``coords`` (zero disk I/O).
 
-    mol_pose = copy.deepcopy(template_mol)
-    if mol_pose.GetNumConformers() == 0:
-        mol_pose.AddConformer(Chem.Conformer(n_atoms), assignId=True)
-    conf = mol_pose.GetConformer()
-    for atom_idx in range(n_atoms):
-        x, y, z = coords[atom_idx]
-        conf.SetAtomPosition(atom_idx, Point3D(float(x), float(y), float(z)))
-
-    if any(atom.GetTotalNumHs(includeNeighbors=False) > 0 for atom in mol_pose.GetAtoms()):
-        mol_pose = Chem.AddHs(mol_pose, addCoords=True)
-
-    preparator = meeko_mod.MoleculePreparation(rigid_macrocycles=True)
-    mol_setups = preparator.prepare(mol_pose)
-    if not mol_setups:
-        raise RuntimeError(f"Meeko produced no setups for {pose_name!r}")
-    pdbqt_str, is_ok, err_msg = meeko_mod.PDBQTWriterLegacy.write_string(mol_setups[0])
-    if not is_ok:
-        raise RuntimeError(f"Meeko PDBQT conversion failed for {pose_name!r}: {err_msg}")
+    :param template_mol: Template RDKit molecule (deep-copied; never mutated in place).
+    :param coords: Uncentered 3D pose coordinates of shape ``(N_atoms, 3)``.
+    :param pose_name: Pose identifier forwarded to ``parse_ligand_pdbqt_fn`` and errors.
+    :param meeko_mod: Pre-imported ``meeko`` module.
+    :param parse_ligand_pdbqt_fn: ``vina_metal.pdbqt.parse_ligand_pdbqt`` callable.
+    :return: Parsed ``vina_metal`` ``LigandModel``.
+    :raises ValueError: If ``coords`` shape mismatches ``template_mol`` or contains non-finite values.
+    :raises RuntimeError: If Meeko PDBQT preparation fails.
+    """
+    pdbqt_str = _prep_pose_ligand_pdbqt_str(template_mol, coords, pose_name, meeko_mod=meeko_mod)
     return parse_ligand_pdbqt_fn(pdbqt_str, is_string=True, name=pose_name)
 
 
@@ -307,10 +331,9 @@ def score_poses_vinametal(
     ) = _import_vina_metal()
 
     rec_path = Path(protein_pdb).expanduser()
-    center = np.asarray(original_center, dtype=np.float64).reshape(1, 3)
-    template_mol = copy.deepcopy(rdkit_mol)
-    if remove_hs:
-        template_mol = Chem.RemoveAllHs(template_mol)
+    template_mol, center = _prepare_pose_template_and_center(
+        rdkit_mol, original_center, remove_hs=remove_hs
+    )
 
     results: list[VinaScore | None] = [None] * n_poses
     with tempfile.TemporaryDirectory(prefix="diffdock_mlx_vina_") as tmp_dir:

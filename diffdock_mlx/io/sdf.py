@@ -218,6 +218,21 @@ def _parse_pocket_center_row(
     return (parsed[0], parsed[1], parsed[2])
 
 
+def _build_col_map(columns: Sequence[str]) -> dict[str, str]:
+    """
+    Map stripped lowercased column names to their first matching original header.
+
+    :param columns: Sequence of original column headers.
+    :return: Dictionary mapping ``col.strip().lower()`` to the first matching header string.
+    """
+    col_by_lower: dict[str, str] = {}
+    for col in columns:
+        low = col.strip().lower()
+        if low not in col_by_lower:
+            col_by_lower[low] = col
+    return col_by_lower
+
+
 def _parse_batch_rows(
     rows: Iterable[Mapping[Any, Any]],
     input_columns: Sequence[str],
@@ -244,11 +259,7 @@ def _parse_batch_rows(
         ``pocket_center_{x,y,z}`` values violate all-or-none finite float validation.
     """
     cols = [str(c) for c in input_columns]
-    col_by_lower: dict[str, str] = {}
-    for col in cols:
-        low = col.strip().lower()
-        if low not in col_by_lower:
-            col_by_lower[low] = col
+    col_by_lower = _build_col_map(cols)
 
     missing_cols = [col for col in ("name", "smiles") if col not in col_by_lower]
     if missing_cols:
@@ -427,6 +438,27 @@ def extract_primary_confidence(confidence: Any) -> float:
     return val
 
 
+def _prepare_pose_template_and_center(
+    rdkit_mol: Chem.Mol,
+    original_center: Any,
+    *,
+    remove_hs: bool = True,
+) -> tuple[Chem.Mol, np.ndarray]:
+    """
+    Deep-copy a template RDKit molecule (optionally stripping hydrogens) and normalize ``original_center``.
+
+    :param rdkit_mol: Template RDKit molecule (deep-copied; never mutated in place).
+    :param original_center: Receptor centering offset convertible to shape ``(1, 3)`` float64.
+    :param remove_hs: If ``True``, strip hydrogens via ``Chem.RemoveAllHs``.
+    :return: Tuple ``(template_mol, center)`` where ``center`` has shape ``(1, 3)`` float64.
+    """
+    center = np.asarray(original_center, dtype=np.float64).reshape(1, 3)
+    template_mol = copy.deepcopy(rdkit_mol)
+    if remove_hs:
+        template_mol = Chem.RemoveAllHs(template_mol)
+    return template_mol, center
+
+
 def _build_mol_with_coords(
     mol: Chem.Mol,
     coords: np.ndarray,
@@ -435,7 +467,17 @@ def _build_mol_with_coords(
     title: str | None = None,
     properties: Mapping[str, str] | None = None,
 ) -> Chem.Mol:
-    """Deep-copy ``mol``, apply 3D coordinates ``(N, 3)``, and set optional title/properties."""
+    """
+    Deep-copy ``mol``, apply 3D coordinates ``(N, 3)``, and set optional title/properties.
+
+    :param mol: Template RDKit molecule (deep-copied; never mutated in place).
+    :param coords: Finite 3D coordinate array of shape ``(mol.GetNumAtoms(), 3)``.
+    :param target_label: Human-readable target label included in non-finite coordinate errors.
+    :param title: Optional SDF record ``_Name`` title.
+    :param properties: Optional mapping of SDF property tag names to string values.
+    :return: Deep-copied RDKit molecule with updated 3D conformer coordinates.
+    :raises ValueError: If ``coords`` shape disagrees with ``mol`` atom count or contains non-finite values.
+    """
     pts = np.asarray(coords, dtype=np.float64)
     n_atoms = mol.GetNumAtoms()
     if pts.shape != (n_atoms, 3):
@@ -443,7 +485,7 @@ def _build_mol_with_coords(
             f"Coordinates shape {pts.shape} does not match molecule atom count ({n_atoms}, 3)"
         )
     if not np.isfinite(pts).all():
-        raise ValueError(f"Non-finite coordinates encountered when writing {target_label}")
+        raise ValueError(f"Non-finite coordinates encountered for {target_label}")
 
     mol_copy = copy.deepcopy(mol)
     if mol_copy.GetNumConformers() == 0:
@@ -476,10 +518,9 @@ def build_uncentered_pose_mols(
     :param remove_hs: Strip hydrogens from ``rdkit_mol`` before assigning pose coordinates.
     :return: List of uncentered RDKit ``Chem.Mol`` objects in input pose order.
     """
-    center = np.asarray(original_center, dtype=np.float64).reshape(1, 3)
-    template_mol = copy.deepcopy(rdkit_mol)
-    if remove_hs:
-        template_mol = Chem.RemoveAllHs(template_mol)
+    template_mol, center = _prepare_pose_template_and_center(
+        rdkit_mol, original_center, remove_hs=remove_hs
+    )
     return [
         _build_mol_with_coords(
             template_mol,
@@ -490,27 +531,35 @@ def build_uncentered_pose_mols(
     ]
 
 
-def _build_pose_properties(
-    mol_name: str,
-    rank: int,
-    confidence: float | None,
-    vina_score: VinaScore | None,
-    pb_result: PoseBustersResult | None = None,
+def _format_pose_score_fields(
+    res: PoseResult,
+    *,
+    uppercase_keys: bool = False,
+    omit_missing: bool = False,
 ) -> dict[str, str]:
-    props: dict[str, str] = {
-        "MOL_NAME": mol_name,
-        "POSE_RANK": str(rank),
+    """
+    Format numeric pose score and PoseBusters fields for SDF tags or ``results.csv`` rows.
+
+    :param res: Ranked :class:`PoseResult` to format.
+    :param uppercase_keys: If ``True``, emit uppercase SDF tag names; otherwise lowercase CSV headers.
+    :param omit_missing: If ``True``, omit fields whose value is ``None`` (SDF tag semantics);
+        otherwise emit ``""`` (CSV cell semantics).
+    :return: Ordered dictionary of formatted field strings.
+    """
+    raw_fields: tuple[tuple[str, str | None], ...] = (
+        ("pose_rank", str(res.rank)),
+        ("diffdock_confidence", f"{res.confidence:.4f}" if res.confidence is not None else None),
+        ("vina_affinity", f"{res.vina_affinity:.3f}" if res.vina_affinity is not None else None),
+        ("vina_inter", f"{res.vina_inter:.3f}" if res.vina_inter is not None else None),
+        ("vina_intra", f"{res.vina_intra:.3f}" if res.vina_intra is not None else None),
+        ("pb_valid", ("True" if res.pb_valid else "False") if res.pb_valid is not None else None),
+        ("pb_failed", str(res.pb_failed) if res.pb_failed is not None else None),
+    )
+    return {
+        (key.upper() if uppercase_keys else key): ("" if val is None else val)
+        for key, val in raw_fields
+        if not (omit_missing and val is None)
     }
-    if confidence is not None:
-        props["DIFFDOCK_CONFIDENCE"] = f"{confidence:.4f}"
-    if vina_score is not None:
-        props["VINA_AFFINITY"] = f"{vina_score.affinity:.3f}"
-        props["VINA_INTER"] = f"{vina_score.inter:.3f}"
-        props["VINA_INTRA"] = f"{vina_score.intra:.3f}"
-    if pb_result is not None:
-        props["PB_VALID"] = "True" if pb_result.pb_valid else "False"
-        props["PB_FAILED"] = str(pb_result.pb_failed)
-    return props
 
 
 def write_poses_sdf(
@@ -583,12 +632,10 @@ def write_poses_sdf(
     if n_poses == 0:
         return []
 
-    center = np.asarray(original_center, dtype=np.float64).reshape(1, 3)
+    template_mol, center = _prepare_pose_template_and_center(
+        rdkit_mol, original_center, remove_hs=remove_hs
+    )
     uncentered = [np.asarray(p, dtype=np.float64) + center for p in poses]
-
-    template_mol = copy.deepcopy(rdkit_mol)
-    if remove_hs:
-        template_mol = Chem.RemoveAllHs(template_mol)
 
     def _vina_key(pose_idx: int, conf_tie: float) -> tuple[int, float, float, int]:
         vs = vina_scores[pose_idx] if vina_scores is not None else None
@@ -633,7 +680,20 @@ def write_poses_sdf(
         conf_val = float(scores[pose_idx]) if scores is not None else None
         vs = vina_scores[pose_idx] if vina_scores is not None else None
         pbr = pb_results[pose_idx] if pb_results is not None else None
-        props = _build_pose_properties(mol_name, rank, conf_val, vs, pbr)
+        pose_result = PoseResult(
+            rank=rank,
+            confidence=conf_val,
+            vina_affinity=float(vs.affinity) if vs is not None else None,
+            vina_inter=float(vs.inter) if vs is not None else None,
+            vina_intra=float(vs.intra) if vs is not None else None,
+            sdf_path=out_path,
+            pb_valid=bool(pbr.pb_valid) if pbr is not None else None,
+            pb_failed=str(pbr.pb_failed) if pbr is not None else None,
+        )
+        props = {
+            "MOL_NAME": mol_name,
+            **_format_pose_score_fields(pose_result, uppercase_keys=True, omit_missing=True),
+        }
         mol_copy = _build_mol_with_coords(
             template_mol,
             uncentered[pose_idx],
@@ -642,18 +702,7 @@ def write_poses_sdf(
             properties=props,
         )
         prepared_mols.append(mol_copy)
-        results.append(
-            PoseResult(
-                rank=rank,
-                confidence=conf_val,
-                vina_affinity=float(vs.affinity) if vs is not None else None,
-                vina_inter=float(vs.inter) if vs is not None else None,
-                vina_intra=float(vs.intra) if vs is not None else None,
-                sdf_path=out_path,
-                pb_valid=bool(pbr.pb_valid) if pbr is not None else None,
-                pb_failed=str(pbr.pb_failed) if pbr is not None else None,
-            )
-        )
+        results.append(pose_result)
 
     owns_writer = writer is None
     if owns_writer:
@@ -761,48 +810,17 @@ class BatchResultsCSVWriter:
         fh, writer = self._require_open()
         base = {out_col: str(row_data.get(src_col, "")) for src_col, out_col in self._input_col_map}
         for res in pose_results:
-            out_row = dict(base)
-            out_row.update(
-                {
-                    "pose_rank": str(res.rank),
-                    "diffdock_confidence": (
-                        f"{res.confidence:.4f}" if res.confidence is not None else ""
-                    ),
-                    "vina_affinity": (
-                        f"{res.vina_affinity:.3f}" if res.vina_affinity is not None else ""
-                    ),
-                    "vina_inter": f"{res.vina_inter:.3f}" if res.vina_inter is not None else "",
-                    "vina_intra": f"{res.vina_intra:.3f}" if res.vina_intra is not None else "",
-                    "pb_valid": (
-                        ("True" if res.pb_valid else "False")
-                        if res.pb_valid is not None
-                        else ""
-                    ),
-                    "pb_failed": str(res.pb_failed) if res.pb_failed is not None else "",
-                    "status": "ok",
-                }
-            )
-            writer.writerow(out_row)
+            writer.writerow({**base, **_format_pose_score_fields(res), "status": "ok"})
         fh.flush()
 
     def write_status_row(self, row_data: Mapping[str, str], status: str) -> None:
         """Append a single status row with blank score/validation columns and flush immediately."""
         fh, writer = self._require_open()
         out_row = {
-            out_col: str(row_data.get(src_col, "")) for src_col, out_col in self._input_col_map
+            **{out_col: str(row_data.get(src_col, "")) for src_col, out_col in self._input_col_map},
+            **dict.fromkeys(RESULTS_SCORE_COLUMNS, ""),
+            "status": status,
         }
-        out_row.update(
-            {
-                "pose_rank": "",
-                "diffdock_confidence": "",
-                "vina_affinity": "",
-                "vina_inter": "",
-                "vina_intra": "",
-                "pb_valid": "",
-                "pb_failed": "",
-                "status": status,
-            }
-        )
         writer.writerow(out_row)
         fh.flush()
 
@@ -891,6 +909,59 @@ def _normalize_rank_key(raw: str | None) -> int | str | None:
         return cleaned
 
 
+def _validate_optional_finite_float(value: float | None, name: str) -> float | None:
+    """
+    Validate an optional finite float parameter, rejecting booleans and non-finite values.
+
+    :param value: Candidate numeric cutoff or ``None``.
+    :param name: Parameter name included in exception messages.
+    :return: Finite ``float``, or ``None`` when ``value`` is ``None``.
+    :raises TypeError: If ``value`` is a ``bool`` or non-numeric type.
+    :raises ValueError: If ``value`` cannot be parsed as a float or is ``NaN``/``±Inf``.
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise TypeError(f"{name} must be a finite float or None, got bool")
+    val = float(value)
+    if not math.isfinite(val):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    return val
+
+
+def _write_csv_rows(
+    target: Path | str | IO[str],
+    fieldnames: Sequence[str],
+    rows: Iterable[Mapping[str, Any]],
+) -> None:
+    """
+    Write a CSV header and dictionary rows to a file path or open text stream.
+
+    :param target: Destination file path (expanding ``~`` and creating parent directories)
+        or an open writable text stream.
+    :param fieldnames: Ordered CSV column headers.
+    :param rows: Iterable of row mappings to emit (extra keys ignored).
+    """
+    if isinstance(target, (Path, str)):
+        out_path = Path(target).expanduser()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        with out_path.open("w", encoding="utf-8", newline="") as fh:
+            _write_csv_rows(fh, fieldnames, rows)
+        return
+    writer = csv.DictWriter(target, fieldnames=list(fieldnames), extrasaction="ignore")
+    writer.writeheader()
+    writer.writerows(rows)
+
+
+def _try_import_pandas() -> Any | None:
+    """Lazily import ``pandas``, returning ``None`` when unavailable."""
+    try:
+        import pandas as pd
+    except ImportError:
+        return None
+    return pd
+
+
 def _pose_filter_detailed(
     sdf_path: Path | str,
     out_sdf: Path | str | None = None,
@@ -907,21 +978,8 @@ def _pose_filter_detailed(
     if pb_valid is not None and not isinstance(pb_valid, bool):
         raise TypeError(f"pb_valid must be a bool or None, got {type(pb_valid).__name__}")
 
-    conf_cutoff_f: float | None = None
-    if conf_cutoff is not None:
-        if isinstance(conf_cutoff, bool):
-            raise TypeError("conf_cutoff must be a finite float or None, got bool")
-        conf_cutoff_f = float(conf_cutoff)
-        if not math.isfinite(conf_cutoff_f):
-            raise ValueError(f"conf_cutoff must be finite, got {conf_cutoff!r}")
-
-    vina_cutoff_f: float | None = None
-    if vina_cutoff is not None:
-        if isinstance(vina_cutoff, bool):
-            raise TypeError("vina_cutoff must be a finite float or None, got bool")
-        vina_cutoff_f = float(vina_cutoff)
-        if not math.isfinite(vina_cutoff_f):
-            raise ValueError(f"vina_cutoff must be finite, got {vina_cutoff!r}")
+    conf_cutoff_f = _validate_optional_finite_float(conf_cutoff, "conf_cutoff")
+    vina_cutoff_f = _validate_optional_finite_float(vina_cutoff, "vina_cutoff")
 
     top_k_int: int | None = None
     if top_k is not None:
@@ -946,6 +1004,12 @@ def _pose_filter_detailed(
     else:
         raise FileNotFoundError(f"SDF path is neither a file nor a directory: {src}")
 
+    need_mols = out_sdf is not None
+    need_keys = in_csv is not None and (out_csv is not None or _build_table)
+    need_records = in_csv is None and _build_table
+    need_csv_rows = in_csv is None and out_csv is not None
+    need_tag_fields = need_records or need_csv_rows
+
     in_fieldnames: list[str] = []
     in_rows: list[dict[str, str]] = []
     in_name_col: str | None = None
@@ -957,22 +1021,21 @@ def _pose_filter_detailed(
         with in_csv_path.open("r", encoding="utf-8-sig", newline="") as fh:
             reader = csv.DictReader(fh)
             in_fieldnames = list(reader.fieldnames or ())
-            in_rows = [{col: _stringify_cell(row.get(col)) for col in in_fieldnames} for row in reader]
-
-        col_by_lower: dict[str, str] = {}
-        for col in in_fieldnames:
-            low = col.strip().lower()
-            if low not in col_by_lower:
-                col_by_lower[low] = col
-        in_name_col = col_by_lower.get("name") or col_by_lower.get("mol_name")
-        in_rank_col = col_by_lower.get("pose_rank")
-        if in_name_col is None or in_rank_col is None:
-            raise ValueError(
-                f"Input CSV {in_csv_path} must contain 'name' (or 'mol_name') and 'pose_rank' "
-                f"columns for lockstep filtering. Found columns: {in_fieldnames}"
-            )
+            col_by_lower = _build_col_map(in_fieldnames)
+            in_name_col = col_by_lower.get("name") or col_by_lower.get("mol_name")
+            in_rank_col = col_by_lower.get("pose_rank")
+            if in_name_col is None or in_rank_col is None:
+                raise ValueError(
+                    f"Input CSV {in_csv_path} must contain 'name' (or 'mol_name') and 'pose_rank' "
+                    f"columns for lockstep filtering. Found columns: {in_fieldnames}"
+                )
+            if need_keys:
+                in_rows = [
+                    {col: _stringify_cell(row.get(col)) for col in in_fieldnames} for row in reader
+                ]
 
     total_poses = 0
+    kept_count = 0
     kept_mols: list[Chem.Mol] = []
     kept_records: list[dict[str, Any]] = []
     kept_csv_rows: list[dict[str, str]] = []
@@ -980,62 +1043,84 @@ def _pose_filter_detailed(
     kept_per_mol: dict[str, int] = {}
 
     for fpath in sdf_files:
-        supplier = Chem.SDMolSupplier(str(fpath), removeHs=False, sanitize=False)
-        for mol in supplier:
+        for mol in Chem.SDMolSupplier(str(fpath), removeHs=False, sanitize=False):
             if mol is None:
                 continue
             total_poses += 1
 
-            mol_name = _extract_pose_mol_name(mol, fpath.stem)
-            pose_rank, pose_rank_raw = _extract_pose_rank(mol)
-            conf_val, conf_raw = _parse_finite_float_prop(mol, "DIFFDOCK_CONFIDENCE")
-            vina_aff, vina_aff_raw = _parse_finite_float_prop(mol, "VINA_AFFINITY")
-            vina_inter, vina_inter_raw = _parse_finite_float_prop(mol, "VINA_INTER")
-            vina_intra, vina_intra_raw = _parse_finite_float_prop(mol, "VINA_INTRA")
-            pb_val = _parse_pb_valid_prop(mol)
-            pb_failed_str = mol.GetProp("PB_FAILED") if mol.HasProp("PB_FAILED") else ""
-
-            # Exact logical-AND filter pipeline
-            if pb_valid is not None and (pb_val is None or pb_val is not pb_valid):
+            # Exact logical-AND filter pipeline (parse only tags needed for active predicates)
+            if pb_valid is not None and _parse_pb_valid_prop(mol) is not pb_valid:
                 continue
+            conf_val, conf_raw = (
+                _parse_finite_float_prop(mol, "DIFFDOCK_CONFIDENCE")
+                if conf_cutoff_f is not None
+                else (None, "")
+            )
             if conf_cutoff_f is not None and (conf_val is None or conf_val < conf_cutoff_f):
                 continue
+            vina_aff, vina_aff_raw = (
+                _parse_finite_float_prop(mol, "VINA_AFFINITY")
+                if vina_cutoff_f is not None
+                else (None, "")
+            )
             if vina_cutoff_f is not None and (vina_aff is None or vina_aff > vina_cutoff_f):
                 continue
+
+            mol_name = _extract_pose_mol_name(mol, fpath.stem)
             if top_k_int is not None and kept_per_mol.get(mol_name, 0) >= top_k_int:
                 continue
 
             kept_per_mol[mol_name] = kept_per_mol.get(mol_name, 0) + 1
-            kept_mols.append(mol)
-            if pose_rank is not None:
-                kept_keys.add((mol_name, pose_rank))
-            elif pose_rank_raw:
-                kept_keys.add((mol_name, pose_rank_raw))
+            kept_count += 1
+            if need_mols:
+                kept_mols.append(mol)
+            if not (need_keys or need_tag_fields):
+                continue
 
-            kept_records.append(
-                {
-                    "name": mol_name,
-                    "pose_rank": pose_rank,
-                    "diffdock_confidence": conf_val,
-                    "vina_affinity": vina_aff,
-                    "vina_inter": vina_inter,
-                    "vina_intra": vina_intra,
-                    "pb_valid": pb_val,
-                    "pb_failed": pb_failed_str,
-                }
-            )
-            kept_csv_rows.append(
-                {
-                    "name": mol_name,
-                    "pose_rank": str(pose_rank) if pose_rank is not None else pose_rank_raw,
-                    "diffdock_confidence": conf_raw,
-                    "vina_affinity": vina_aff_raw,
-                    "vina_inter": vina_inter_raw,
-                    "vina_intra": vina_intra_raw,
-                    "pb_valid": ("True" if pb_val else "False") if pb_val is not None else "",
-                    "pb_failed": pb_failed_str,
-                }
-            )
+            pose_rank, pose_rank_raw = _extract_pose_rank(mol)
+            if need_keys:
+                rank_key: int | str = pose_rank if pose_rank is not None else pose_rank_raw
+                if rank_key != "":
+                    kept_keys.add((mol_name, rank_key))
+            if not need_tag_fields:
+                continue
+
+            if conf_cutoff_f is None:
+                conf_val, conf_raw = _parse_finite_float_prop(mol, "DIFFDOCK_CONFIDENCE")
+            if vina_cutoff_f is None:
+                vina_aff, vina_aff_raw = _parse_finite_float_prop(mol, "VINA_AFFINITY")
+            pb_val = pb_valid if pb_valid is not None else _parse_pb_valid_prop(mol)
+            vina_inter, vina_inter_raw = _parse_finite_float_prop(mol, "VINA_INTER")
+            vina_intra, vina_intra_raw = _parse_finite_float_prop(mol, "VINA_INTRA")
+            pb_failed_str = mol.GetProp("PB_FAILED") if mol.HasProp("PB_FAILED") else ""
+
+            if need_records:
+                kept_records.append(
+                    {
+                        "name": mol_name,
+                        "pose_rank": pose_rank,
+                        "diffdock_confidence": conf_val,
+                        "vina_affinity": vina_aff,
+                        "vina_inter": vina_inter,
+                        "vina_intra": vina_intra,
+                        "pb_valid": pb_val,
+                        "pb_failed": pb_failed_str,
+                    }
+                )
+            if need_csv_rows:
+                # Preserve verbatim raw SDF tag strings without reformatting.
+                kept_csv_rows.append(
+                    {
+                        "name": mol_name,
+                        "pose_rank": str(pose_rank) if pose_rank is not None else pose_rank_raw,
+                        "diffdock_confidence": conf_raw,
+                        "vina_affinity": vina_aff_raw,
+                        "vina_inter": vina_inter_raw,
+                        "vina_intra": vina_intra_raw,
+                        "pb_valid": ("True" if pb_val else "False") if pb_val is not None else "",
+                        "pb_failed": pb_failed_str,
+                    }
+                )
 
     if out_sdf is not None:
         out_sdf_path = Path(out_sdf).expanduser()
@@ -1051,71 +1136,41 @@ def _pose_filter_detailed(
             finally:
                 writer.close()
 
-    if in_csv is not None:
+    result: Any = None
+    if need_keys:
         assert in_name_col is not None and in_rank_col is not None
-        filtered_in_rows: list[dict[str, str]] = []
-        for row in in_rows:
-            row_name = row.get(in_name_col, "").strip()
-            row_rank = _normalize_rank_key(row.get(in_rank_col))
-            if row_name and row_rank is not None and (row_name, row_rank) in kept_keys:
-                filtered_in_rows.append(row)
-
-        out_csv_path: Path | None = None
-        if out_csv is not None:
-            out_csv_path = Path(out_csv).expanduser()
-            out_csv_path.parent.mkdir(parents=True, exist_ok=True)
-            with out_csv_path.open("w", encoding="utf-8", newline="") as fh:
-                csv_writer = csv.DictWriter(
-                    fh,
-                    fieldnames=in_fieldnames,
-                    extrasaction="ignore",
-                )
-                csv_writer.writeheader()
-                csv_writer.writerows(filtered_in_rows)
-
-        result: Any = None
+        filtered_in_rows = [
+            row
+            for row in in_rows
+            if (row_name := row.get(in_name_col, "").strip())
+            and (row_rank := _normalize_rank_key(row.get(in_rank_col))) is not None
+            and (row_name, row_rank) in kept_keys
+        ]
+        out_csv_path = Path(out_csv).expanduser() if out_csv is not None else None
+        if out_csv_path is not None:
+            _write_csv_rows(out_csv_path, in_fieldnames, filtered_in_rows)
         if _build_table:
-            try:
-                import pandas as pd
-            except ImportError:
+            if (pd := _try_import_pandas()) is None:
                 result = filtered_in_rows
+            elif out_csv_path is not None:
+                result = pd.read_csv(out_csv_path)
             else:
-                if out_csv_path is not None:
-                    result = pd.read_csv(out_csv_path)
-                else:
-                    buf = io.StringIO()
-                    buf_writer = csv.DictWriter(
-                        buf,
-                        fieldnames=in_fieldnames,
-                        extrasaction="ignore",
-                    )
-                    buf_writer.writeheader()
-                    buf_writer.writerows(filtered_in_rows)
-                    buf.seek(0)
-                    result = pd.read_csv(buf)
-        return result, len(kept_mols), total_poses, len(kept_per_mol)
-
-    if out_csv is not None:
-        out_csv_path = Path(out_csv).expanduser()
-        out_csv_path.parent.mkdir(parents=True, exist_ok=True)
-        with out_csv_path.open("w", encoding="utf-8", newline="") as fh:
-            csv_writer = csv.DictWriter(
-                fh,
-                fieldnames=list(POSE_FILTER_COLUMNS),
-                extrasaction="ignore",
+                buf = io.StringIO()
+                _write_csv_rows(buf, in_fieldnames, filtered_in_rows)
+                buf.seek(0)
+                result = pd.read_csv(buf)
+    elif in_csv is None:
+        if out_csv is not None:
+            _write_csv_rows(out_csv, POSE_FILTER_COLUMNS, kept_csv_rows)
+        if _build_table:
+            pd = _try_import_pandas()
+            result = (
+                kept_records
+                if pd is None
+                else pd.DataFrame(kept_records, columns=list(POSE_FILTER_COLUMNS))
             )
-            csv_writer.writeheader()
-            csv_writer.writerows(kept_csv_rows)
 
-    result = None
-    if _build_table:
-        try:
-            import pandas as pd
-        except ImportError:
-            result = kept_records
-        else:
-            result = pd.DataFrame(kept_records, columns=list(POSE_FILTER_COLUMNS))
-    return result, len(kept_mols), total_poses, len(kept_per_mol)
+    return result, kept_count, total_poses, len(kept_per_mol)
 
 
 def pose_filter(

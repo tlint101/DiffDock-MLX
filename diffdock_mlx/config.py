@@ -13,7 +13,7 @@ from __future__ import annotations
 import logging
 import math
 from collections.abc import Iterator, Mapping
-from dataclasses import dataclass, field, fields, replace
+from dataclasses import MISSING, dataclass, field, fields, replace
 from importlib import resources
 from pathlib import Path
 from types import MappingProxyType
@@ -59,59 +59,6 @@ POCKET_DEFAULT_INFERENCE_ARGS: Mapping[str, Any] = MappingProxyType(
         "initial_noise_std_proportion": -1.0,
     }
 )
-
-# Fallback copy of the bundled default_inference_args.yaml keys
-# used only if package resource reading is unavailable.
-_FALLBACK_DEFAULT_INFERENCE_ARGS: dict[str, Any] = {
-    "actual_steps": 19,
-    "ckpt": "best_ema_inference_epoch_model.pt",
-    "confidence_ckpt": "best_model_epoch75.pt",
-    "confidence_model_dir": "./workdir/v1.1/confidence_model",
-    "different_schedules": False,
-    "inf_sched_alpha": 1.0,
-    "inf_sched_beta": 1.0,
-    "inference_steps": 20,
-    "initial_noise_std_proportion": 1.4601642460337794,
-    "limit_failures": 5,
-    "model_dir": "./workdir/v1.1/score_model",
-    "no_final_step_noise": True,
-    "no_model": False,
-    "no_random": False,
-    "no_random_pocket": False,
-    "ode": False,
-    "old_filtering_model": True,
-    "old_score_model": False,
-    "pb_filter": "rank",
-    "pb_mode": "dock",
-    "posebusters": True,
-    "poses": 10,
-    "resample_rdkit": False,
-    "sigma_schedule": "expbeta",
-    "temp_psi_rot": 0.9022615585677628,
-    "temp_psi_tor": 0.5946212391366862,
-    "temp_psi_tr": 0.727287304570729,
-    "temp_sampling_rot": 2.06391612594481,
-    "temp_sampling_tor": 7.044261621607846,
-    "temp_sampling_tr": 1.170050527854316,
-    "temp_sigma_data_rot": 0.7464326999906034,
-    "temp_sigma_data_tor": 0.6943254174849822,
-    "temp_sigma_data_tr": 0.9299802531572672,
-}
-
-
-def load_bundled_default_inference_args() -> dict[str, Any]:
-    """Load the 30 bundled upstream ``default_inference_args.yaml`` defaults."""
-    try:
-        yaml_res = resources.files("diffdock_mlx").joinpath("default_inference_args.yaml")
-        text = yaml_res.read_text(encoding="utf-8")
-        loaded = yaml.safe_load(text)
-        if isinstance(loaded, dict):
-            merged = dict(_FALLBACK_DEFAULT_INFERENCE_ARGS)
-            merged.update(loaded)
-            return merged
-    except (FileNotFoundError, ModuleNotFoundError, OSError):
-        pass
-    return dict(_FALLBACK_DEFAULT_INFERENCE_ARGS)
 
 
 @dataclass
@@ -287,6 +234,44 @@ class InferenceConfig:
 _INFERENCE_FIELD_NAMES: frozenset[str] = frozenset(
     f.name for f in fields(InferenceConfig) if f.name != "extra"
 )
+
+# Exact 33 keys shipped in bundled default_inference_args.yaml (keeps dynamic
+# runtime fields such as vina_score out of the static bundled fallback).
+_DEFAULT_INFERENCE_YAML_KEYS: tuple[str, ...] = (
+    "actual_steps", "ckpt", "confidence_ckpt", "confidence_model_dir",
+    "different_schedules", "inf_sched_alpha", "inf_sched_beta", "inference_steps",
+    "initial_noise_std_proportion", "limit_failures", "model_dir", "no_final_step_noise",
+    "no_model", "no_random", "no_random_pocket", "ode", "old_filtering_model",
+    "old_score_model", "pb_filter", "pb_mode", "posebusters", "poses", "resample_rdkit",
+    "sigma_schedule", "temp_psi_rot", "temp_psi_tor", "temp_psi_tr",
+    "temp_sampling_rot", "temp_sampling_tor", "temp_sampling_tr",
+    "temp_sigma_data_rot", "temp_sigma_data_tor", "temp_sigma_data_tr",
+)
+_FALLBACK_DEFAULT_INFERENCE_ARGS: dict[str, Any] = {
+    f.name: f.default
+    for f in fields(InferenceConfig)
+    if f.name in _DEFAULT_INFERENCE_YAML_KEYS and f.default is not MISSING
+}
+
+
+def load_bundled_default_inference_args() -> dict[str, Any]:
+    """
+    Load the 33 bundled ``default_inference_args.yaml`` defaults.
+
+    :return: Dictionary mapping each bundled YAML default key to its value.
+    """
+    try:
+        yaml_res = resources.files("diffdock_mlx").joinpath("default_inference_args.yaml")
+        text = yaml_res.read_text(encoding="utf-8")
+        loaded = yaml.safe_load(text)
+        if isinstance(loaded, dict):
+            merged = dict(_FALLBACK_DEFAULT_INFERENCE_ARGS)
+            merged.update(loaded)
+            return merged
+    except (FileNotFoundError, ModuleNotFoundError, OSError):
+        pass
+    return dict(_FALLBACK_DEFAULT_INFERENCE_ARGS)
+
 
 _FLOAT_INFERENCE_FIELDS: frozenset[str] = frozenset(
     {
