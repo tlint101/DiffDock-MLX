@@ -7,7 +7,6 @@ MLX port of ``.ref/DiffDock/models/cg_model.py:CGModel`` matching official
 
 from __future__ import annotations
 
-from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -19,6 +18,16 @@ from mlx import nn
 
 from diffdock_mlx.featurization.graph import PaddedEdges, ScoreStepGraph, pad_diffdock_edges
 from diffdock_mlx.featurization.ligand import LigandData
+from diffdock_mlx.nn._mixins import (
+    _CompiledModelMixin,
+    _edge_bucket_size,
+    _EdgeTensors,
+    _pack_edges,
+    _prepare_torsion_edges,
+    _resolve_rec_x,
+    _ScoreReadoutMixin,
+    _unpack_edges,
+)
 from diffdock_mlx.nn.equivariant import (
     IN_LIG_EDGE_FEATURES,
     LIG_FEATURE_DIMS,
@@ -28,13 +37,10 @@ from diffdock_mlx.nn.equivariant import (
     TensorProductConvLayer,
     get_irrep_seq,
     get_timestep_embedding,
+    make_fc_block,
     resolve_lm_config,
-    scatter_mean,
-    unsimplified_full_tp_irreps,
     validate_lig_batch,
 )
-
-_COMPILED_CACHE_MAXSIZE: int = 16
 
 
 @dataclass
@@ -177,20 +183,13 @@ def prepare_score_inputs(
     rec_ei = np.asarray(rec_edge_index, dtype=np.int64)
     lr_ei = np.asarray(lr_edge_index, dtype=np.int64)
     rl_ei = np.flip(lr_ei, axis=0)
-    tor_b = np.asarray(tor_bonds, dtype=np.int32).reshape(2, -1)
-    tor_ei = np.asarray(tor_edge_index, dtype=np.int64).reshape(2, -1)
-
-    def _bsize(e_count: int) -> int | None:
-        if not bucket_pad:
-            return e_count
-        return None if e_count > 0 else 0
 
     lig_edges = pad_diffdock_edges(
         lig_ei,
         pos_receiver=lig_pos_np,
         pos_sender=lig_pos_np,
         edge_attr=lig_ea,
-        bucket_size=_bsize(int(lig_ei.shape[1])),
+        bucket_size=_edge_bucket_size(int(lig_ei.shape[1]), bucket_pad),
         as_mlx=True,
     )
 
@@ -208,7 +207,7 @@ def prepare_score_inputs(
                 rec_ei,
                 pos_receiver=rec_pos_np,
                 pos_sender=rec_pos_np,
-                bucket_size=_bsize(int(rec_ei.shape[1])),
+                bucket_size=_edge_bucket_size(int(rec_ei.shape[1]), bucket_pad),
                 as_mlx=True,
             )
         )
@@ -220,12 +219,12 @@ def prepare_score_inputs(
             rec_ei,
             pos_receiver=rec_pos_np,
             pos_sender=rec_pos_np,
-            bucket_size=_bsize(int(rec_ei.shape[1])),
+            bucket_size=_edge_bucket_size(int(rec_ei.shape[1]), bucket_pad),
             as_mlx=True,
         )
         rec_x_mx = mx.array(np.asarray(rec_x, dtype=np.float32))
 
-    lr_bucket = _bsize(int(lr_ei.shape[1]))
+    lr_bucket = _edge_bucket_size(int(lr_ei.shape[1]), bucket_pad)
     lr_edges = pad_diffdock_edges(
         lr_ei,
         pos_receiver=lig_pos_np,
@@ -242,25 +241,13 @@ def prepare_score_inputs(
         as_mlx=True,
     )
 
-    if tor_b.shape[1] > 0:
-        if tor_bond_pos is not None:
-            bond_pos = np.asarray(tor_bond_pos, dtype=np.float32)
-            expected_shape = (int(tor_b.shape[1]), 3)
-            if bond_pos.shape != expected_shape:
-                raise ValueError(
-                    f"tor_bond_pos must have shape {expected_shape}, got {bond_pos.shape}"
-                )
-        else:
-            bond_pos = (0.5 * (lig_pos_np[tor_b[0]] + lig_pos_np[tor_b[1]])).astype(np.float32)
-        tor_edges: PaddedEdges | None = pad_diffdock_edges(
-            tor_ei,
-            pos_receiver=bond_pos,
-            pos_sender=lig_pos_np,
-            bucket_size=_bsize(int(tor_ei.shape[1])),
-            as_mlx=True,
-        )
-    else:
-        tor_edges = None
+    tor_b, tor_edges = _prepare_torsion_edges(
+        lig_pos_np,
+        tor_bonds,
+        tor_edge_index,
+        tor_bond_pos,
+        bucket_pad=bucket_pad,
+    )
 
     so3_sn, torus_sn = _resolve_score_norms(
         rot_sigma=float(rot_sigma if rot_sigma is not None else 1.0),
@@ -338,22 +325,14 @@ def prepare_score_inputs_from_graph(
     )
     if use_cache:
         rec_x: np.ndarray | None = None
-    elif full_rec_x is not None:
-        rec_x = (
-            full_rec_x
-            if step_graph.all_residues_kept
-            else full_rec_x[step_graph.residues_to_keep]
-        )
     else:
-        if esm_embeddings is None:
-            raise ValueError(
+        rec_x = _resolve_rec_x(
+            step_graph,
+            full_rec_x=full_rec_x,
+            esm_embeddings=esm_embeddings,
+            error_message=(
                 "Either esm_embeddings or full_rec_x is required when receptor cache is not active"
-            )
-        kept_esm = np.asarray(esm_embeddings, dtype=np.float32)[
-            step_graph.residues_to_keep
-        ]
-        rec_x = np.concatenate(
-            [step_graph.rec_residue_features.astype(np.float32), kept_esm], axis=1
+            ),
         )
     return prepare_score_inputs(
         lig_x=ligand.atom_features,
@@ -491,23 +470,17 @@ def prepare_score_inputs_batch(
         lr_ei_parts.append(np.stack([lr_ei_g[0] + lig_off, lr_ei_g[1] + rec_off], axis=0))
 
         if not use_cache:
-            if full_rec_x is not None:
-                rec_x_g = (
-                    full_rec_x if g.all_residues_kept else full_rec_x[g.residues_to_keep]
+            rec_x_parts.append(
+                _resolve_rec_x(
+                    g,
+                    full_rec_x=full_rec_x,
+                    esm_embeddings=esm_np,
+                    error_message=(
+                        "Either esm_embeddings or full_rec_x is required "
+                        "when receptor cache is not active"
+                    ),
                 )
-            else:
-                if esm_np is None:
-                    raise ValueError(
-                        "Either esm_embeddings or full_rec_x is required when receptor cache is not active"
-                    )
-                rec_x_g = np.concatenate(
-                    [
-                        g.rec_residue_features.astype(np.float32),
-                        esm_np[g.residues_to_keep],
-                    ],
-                    axis=1,
-                )
-            rec_x_parts.append(np.asarray(rec_x_g, dtype=np.float32))
+            )
             rec_ei_g = np.asarray(g.rec_edge_index, dtype=np.int64).reshape(2, -1)
             rec_ei_parts.append(rec_ei_g + rec_off)
 
@@ -586,7 +559,7 @@ def prepare_score_inputs_batch(
     )
 
 
-class DiffDockScoreModel(nn.Module):
+class DiffDockScoreModel(_ScoreReadoutMixin, _CompiledModelMixin, nn.Module):
     """Pure-MLX DiffDock-L coarse-grained score model (``CGModel``, ``old_score_model: false``)."""
 
     def __init__(
@@ -634,6 +607,8 @@ class DiffDockScoreModel(nn.Module):
             raise NotImplementedError(
                 "separate_noise_schedule=True is not supported by DiffDockScoreModel"
             )
+        if int(num_conv_layers) < 1:
+            raise ValueError(f"num_conv_layers must be >= 1, got {num_conv_layers}")
 
         self.ns = int(ns)
         self.nv = int(nv)
@@ -676,14 +651,12 @@ class DiffDockScoreModel(nn.Module):
             feature_dims=LIG_FEATURE_DIMS,
             sigma_embed_dim=self.sigma_embed_dim,
         )
-        self.lig_edge_embedding = nn.Sequential(
-            nn.Linear(
-                self.in_lig_edge_features + self.sigma_embed_dim + self.distance_embed_dim,
-                self.ns,
-            ),
-            nn.ReLU(),
-            nn.Dropout(self.dropout),
-            nn.Linear(self.ns, self.ns),
+        self.lig_edge_embedding = make_fc_block(
+            self.in_lig_edge_features + self.sigma_embed_dim + self.distance_embed_dim,
+            self.ns,
+            self.ns,
+            layers=2,
+            dropout=self.dropout,
         )
 
         self.rec_node_embedding = AtomEncoder(
@@ -692,23 +665,26 @@ class DiffDockScoreModel(nn.Module):
             sigma_embed_dim=0,
             lm_embedding_dim=self.lm_embedding_dim,
         )
-        self.rec_edge_embedding = nn.Sequential(
-            nn.Linear(self.distance_embed_dim, self.ns),
-            nn.ReLU(),
-            nn.Dropout(self.dropout),
-            nn.Linear(self.ns, self.ns),
+        self.rec_edge_embedding = make_fc_block(
+            self.distance_embed_dim,
+            self.ns,
+            self.ns,
+            layers=2,
+            dropout=self.dropout,
         )
-        self.rec_sigma_embedding = nn.Sequential(
-            nn.Linear(self.sigma_embed_dim, self.ns),
-            nn.ReLU(),
-            nn.Dropout(self.dropout),
-            nn.Linear(self.ns, self.ns),
+        self.rec_sigma_embedding = make_fc_block(
+            self.sigma_embed_dim,
+            self.ns,
+            self.ns,
+            layers=2,
+            dropout=self.dropout,
         )
-        self.cross_edge_embedding = nn.Sequential(
-            nn.Linear(self.sigma_embed_dim + self.cross_distance_embed_dim, self.ns),
-            nn.ReLU(),
-            nn.Dropout(self.dropout),
-            nn.Linear(self.ns, self.ns),
+        self.cross_edge_embedding = make_fc_block(
+            self.sigma_embed_dim + self.cross_distance_embed_dim,
+            self.ns,
+            self.ns,
+            layers=2,
+            dropout=self.dropout,
         )
 
         self.lig_distance_expansion = GaussianSmearing(
@@ -787,83 +763,12 @@ class DiffDockScoreModel(nn.Module):
                 )
             )
 
-        # Center-of-mass translation and rotation readout heads
-        self.center_distance_expansion = GaussianSmearing(
-            0.0, self.center_max_distance, self.distance_embed_dim
-        )
-        self.center_edge_embedding = nn.Sequential(
-            nn.Linear(self.distance_embed_dim + self.sigma_embed_dim, self.ns),
-            nn.ReLU(),
-            nn.Dropout(self.dropout),
-            nn.Linear(self.ns, self.ns),
-        )
-        self.final_conv = TensorProductConvLayer(
-            in_irreps=self.conv_layers[-1].out_irreps,
-            sh_irreps=self.sh_irreps,
-            out_irreps="2x1o + 2x1e" if not self.odd_parity else "1x1o + 1x1e",
-            n_edge_features=2 * self.ns,
-            residual=False,
-            dropout=self.dropout,
-            batch_norm=self.batch_norm,
+        # Center-of-mass translation/rotation and torsion readout heads on self
+        self._init_score_readout_heads(
+            conv_cls=TensorProductConvLayer,
+            final_conv_faster=False,
             use_custom_kernel=use_custom_kernel,
         )
-        self.tr_final_layer = nn.Sequential(
-            nn.Linear(1 + self.sigma_embed_dim, self.ns),
-            nn.Dropout(self.dropout),
-            nn.ReLU(),
-            nn.Linear(self.ns, 1),
-        )
-        self.rot_final_layer = nn.Sequential(
-            nn.Linear(1 + self.sigma_embed_dim, self.ns),
-            nn.Dropout(self.dropout),
-            nn.ReLU(),
-            nn.Linear(self.ns, 1),
-        )
-
-        # Torsion readout head
-        if not self.no_torsion:
-            self.final_edge_embedding = nn.Sequential(
-                nn.Linear(self.distance_embed_dim, self.ns),
-                nn.ReLU(),
-                nn.Dropout(self.dropout),
-                nn.Linear(self.ns, self.ns),
-            )
-            self.final_tp_tor = o3.FullTensorProduct(
-                self.sh_irreps, "2e", use_custom_kernel=use_custom_kernel
-            )
-            tor_sh_irreps = (
-                unsimplified_full_tp_irreps(self.sh_irreps, "2e")
-                if self.use_second_order_repr
-                else self.final_tp_tor.irreps_out
-            )
-            self.tor_bond_conv = TensorProductConvLayer(
-                in_irreps=self.conv_layers[-1].out_irreps,
-                sh_irreps=tor_sh_irreps,
-                out_irreps=(
-                    f"{self.ns}x0o + {self.ns}x0e"
-                    if not self.odd_parity
-                    else f"{self.ns}x0o"
-                ),
-                n_edge_features=3 * self.ns,
-                residual=False,
-                dropout=self.dropout,
-                batch_norm=self.batch_norm,
-                preserve_unsimplified_sh=self.use_second_order_repr,
-                use_custom_kernel=use_custom_kernel,
-            )
-            self.tor_final_layer = nn.Sequential(
-                nn.Linear(
-                    2 * self.ns if not self.odd_parity else self.ns,
-                    self.ns,
-                    bias=False,
-                ),
-                nn.Tanh(),
-                nn.Dropout(self.dropout),
-                nn.Linear(self.ns, 1, bias=False),
-            )
-
-        # Store bounded LRU compiled-function cache outside Module dict state.
-        object.__setattr__(self, "_compiled_cache", OrderedDict())
 
     @classmethod
     def from_config(
@@ -944,21 +849,6 @@ class DiffDockScoreModel(nn.Module):
             use_custom_kernel=use_custom_kernel,
         )
 
-    def _clear_compiled_cache(self) -> None:
-        self._compiled_cache.clear()
-
-    def load_weights(self, file_or_weights, strict: bool = True):
-        self._clear_compiled_cache()
-        return super().load_weights(file_or_weights, strict=strict)
-
-    def eval(self):
-        self._clear_compiled_cache()
-        return super().eval()
-
-    def train(self, mode: bool = True):
-        self._clear_compiled_cache()
-        return super().train(mode)
-
     def _embed_receptor_static(
         self,
         rec_x: mx.array,
@@ -1022,8 +912,7 @@ class DiffDockScoreModel(nn.Module):
         """
         rec_pos_np = np.asarray(rec_pos, dtype=np.float32)
         rec_ei = np.asarray(rec_edge_index, dtype=np.int64)
-        e_count = int(rec_ei.shape[1])
-        bsize = (None if e_count > 0 else 0) if bucket_pad else e_count
+        bsize = _edge_bucket_size(int(rec_ei.shape[1]), bucket_pad)
         rec_edges = pad_diffdock_edges(
             rec_ei,
             pos_receiver=rec_pos_np,
@@ -1061,30 +950,10 @@ class DiffDockScoreModel(nn.Module):
         lig_x: mx.array,
         lig_pos: mx.array,
         rec_x: mx.array,
-        lig_src: mx.array,
-        lig_dst: mx.array,
-        lig_dst_gather: mx.array,
-        lig_vec: mx.array,
-        lig_dist: mx.array,
-        lig_mask: mx.array,
-        lig_bond_attr: mx.array,
-        rec_src: mx.array,
-        rec_dst: mx.array,
-        rec_dst_gather: mx.array,
-        rec_vec: mx.array,
-        rec_dist: mx.array,
-        rec_mask: mx.array,
-        lr_src: mx.array,
-        lr_dst: mx.array,
-        lr_dst_gather: mx.array,
-        lr_vec: mx.array,
-        lr_dist: mx.array,
-        lr_mask: mx.array,
-        rl_src: mx.array,
-        rl_dst: mx.array,
-        rl_dst_gather: mx.array,
-        rl_vec: mx.array,
-        rl_mask: mx.array,
+        lig_edges: _EdgeTensors,
+        rec_edges: _EdgeTensors,
+        lr_edges: _EdgeTensors,
+        rl_edges: _EdgeTensors,
         t_tr: mx.array,
         tr_sigma: mx.array,
         so3_score_norm: mx.array,
@@ -1100,15 +969,13 @@ class DiffDockScoreModel(nn.Module):
         cached_rec_sh: mx.array | None = None,
         has_torsion: bool = False,
         tor_bonds: mx.array | None = None,
-        tor_src: mx.array | None = None,
-        tor_dst: mx.array | None = None,
-        tor_dst_gather: mx.array | None = None,
-        tor_vec: mx.array | None = None,
-        tor_dist: mx.array | None = None,
-        tor_mask: mx.array | None = None,
+        tor_edges: _EdgeTensors | None = None,
         n_rot_bonds: int = 0,
         capture_intermediates: bool = False,
     ) -> tuple[mx.array, mx.array, mx.array] | tuple[mx.array, mx.array, mx.array, dict[str, mx.array]]:
+        assert lig_edges.dist is not None and lig_edges.attr is not None
+        assert rec_edges.dist is not None
+        assert lr_edges.dist is not None
         intermediates: dict[str, mx.array] = {}
 
         # 1. Receptor embedding stack (reused strictly when uncropped & cached)
@@ -1123,21 +990,21 @@ class DiffDockScoreModel(nn.Module):
             else:
                 rec_node_base = mx.tile(cached_rec_node, (num_graphs, 1))
                 rec_edge_base = self.rec_edge_embedding(
-                    self.rec_distance_expansion(rec_dist)
+                    self.rec_distance_expansion(rec_edges.dist)
                 )
                 rec_edge_sh = o3.spherical_harmonics(
-                    self.sh_irreps, rec_vec, normalize=True, normalization="component"
+                    self.sh_irreps, rec_edges.vec, normalize=True, normalization="component"
                 )
         else:
             rec_node_base, rec_edge_base, rec_edge_sh, rec_node_embedded = (
                 self._embed_receptor_static(
                     rec_x,
-                    rec_src,
-                    rec_dst,
-                    rec_dst_gather,
-                    rec_vec,
-                    rec_dist,
-                    rec_mask,
+                    rec_edges.src,
+                    rec_edges.dst,
+                    rec_edges.dst_gather,
+                    rec_edges.vec,
+                    rec_edges.dist,
+                    rec_edges.mask,
                     n_rec,
                 )
             )
@@ -1167,14 +1034,14 @@ class DiffDockScoreModel(nn.Module):
             intermediates["lig_node_embedded"] = lig_node_embedded
 
         lig_edge_sigma = mx.broadcast_to(
-            graph_sigma_emb, (lig_src.shape[0], self.sigma_embed_dim)
+            graph_sigma_emb, (lig_edges.src.shape[0], self.sigma_embed_dim)
         )
-        lig_edge_len_emb = self.lig_distance_expansion(lig_dist)
+        lig_edge_len_emb = self.lig_distance_expansion(lig_edges.dist)
         lig_edge_attr = self.lig_edge_embedding(
-            mx.concatenate([lig_bond_attr, lig_edge_sigma, lig_edge_len_emb], axis=1)
+            mx.concatenate([lig_edges.attr, lig_edge_sigma, lig_edge_len_emb], axis=1)
         )
         lig_edge_sh = o3.spherical_harmonics(
-            self.sh_irreps, lig_vec, normalize=True, normalization="component"
+            self.sh_irreps, lig_edges.vec, normalize=True, normalization="component"
         )
 
         lig_node_attr = lig_node_embedded
@@ -1183,19 +1050,19 @@ class DiffDockScoreModel(nn.Module):
                 edge_attr_ = mx.concatenate(
                     [
                         lig_edge_attr,
-                        lig_node_attr[lig_dst_gather, : self.ns],
-                        lig_node_attr[lig_src, : self.ns],
+                        lig_node_attr[lig_edges.dst_gather, : self.ns],
+                        lig_node_attr[lig_edges.src, : self.ns],
                     ],
                     axis=1,
                 )
                 lig_node_attr = layer.forward_single(
                     lig_node_attr,
-                    lig_src,
-                    lig_dst,
+                    lig_edges.src,
+                    lig_edges.dst,
                     edge_attr_,
                     lig_edge_sh,
                     out_nodes=n_lig,
-                    edge_mask=lig_mask,
+                    edge_mask=lig_edges.mask,
                     receiver_attr=lig_node_attr,
                 )
 
@@ -1204,48 +1071,48 @@ class DiffDockScoreModel(nn.Module):
 
         # 3. Cross-molecular edges & unified graph interaction layers
         lr_edge_sigma = mx.broadcast_to(
-            graph_sigma_emb, (lr_src.shape[0], self.sigma_embed_dim)
+            graph_sigma_emb, (lr_edges.src.shape[0], self.sigma_embed_dim)
         )
         lr_edge_attr = self.cross_edge_embedding(
             mx.concatenate(
-                [lr_edge_sigma, self.cross_distance_expansion(lr_dist)], axis=1
+                [lr_edge_sigma, self.cross_distance_expansion(lr_edges.dist)], axis=1
             )
         )
         lr_edge_sh = o3.spherical_harmonics(
-            self.sh_irreps, lr_vec, normalize=True, normalization="component"
+            self.sh_irreps, lr_edges.vec, normalize=True, normalization="component"
         )
         # Reversed rl_vec is already -(rec_pos - lig_pos)
         rl_edge_sh = o3.spherical_harmonics(
-            self.sh_irreps, rl_vec, normalize=True, normalization="component"
+            self.sh_irreps, rl_edges.vec, normalize=True, normalization="component"
         )
 
         n_total = n_lig + n_rec
         node_attr = mx.concatenate([lig_node_attr, rec_node_attr], axis=0)
 
         # Map all 4 edge groups into unified [0 .. n_total) node indexing with sink = n_total
-        lig_dst_u = mx.where(lig_mask > 0.5, lig_dst, n_total)
-        lr_src_u = lr_src + n_lig
-        lr_dst_u = mx.where(lr_mask > 0.5, lr_dst, n_total)
-        rec_src_u = rec_src + n_lig
-        rec_dst_u = mx.where(rec_mask > 0.5, rec_dst + n_lig, n_total)
-        rec_dst_g_u = rec_dst_gather + n_lig
-        rl_dst_u = mx.where(rl_mask > 0.5, rl_dst + n_lig, n_total)
-        rl_dst_g_u = rl_dst_gather + n_lig
+        lig_dst_u = mx.where(lig_edges.mask > 0.5, lig_edges.dst, n_total)
+        lr_src_u = lr_edges.src + n_lig
+        lr_dst_u = mx.where(lr_edges.mask > 0.5, lr_edges.dst, n_total)
+        rec_src_u = rec_edges.src + n_lig
+        rec_dst_u = mx.where(rec_edges.mask > 0.5, rec_edges.dst + n_lig, n_total)
+        rec_dst_g_u = rec_edges.dst_gather + n_lig
+        rl_dst_u = mx.where(rl_edges.mask > 0.5, rl_edges.dst + n_lig, n_total)
+        rl_dst_g_u = rl_edges.dst_gather + n_lig
 
         num_conv = len(self.conv_layers)
         for l_idx, layer in enumerate(self.conv_layers):
             g0_attr = mx.concatenate(
                 [
                     lig_edge_attr,
-                    node_attr[lig_dst_gather, : self.ns],
-                    node_attr[lig_src, : self.ns],
+                    node_attr[lig_edges.dst_gather, : self.ns],
+                    node_attr[lig_edges.src, : self.ns],
                 ],
                 axis=1,
             )
             g1_attr = mx.concatenate(
                 [
                     lr_edge_attr,
-                    node_attr[lr_dst_gather, : self.ns],
+                    node_attr[lr_edges.dst_gather, : self.ns],
                     node_attr[lr_src_u, : self.ns],
                 ],
                 axis=1,
@@ -1263,7 +1130,7 @@ class DiffDockScoreModel(nn.Module):
                     [
                         lr_edge_attr,
                         node_attr[rl_dst_g_u, : self.ns],
-                        node_attr[rl_src, : self.ns],
+                        node_attr[rl_edges.src, : self.ns],
                     ],
                     axis=1,
                 )
@@ -1271,15 +1138,17 @@ class DiffDockScoreModel(nn.Module):
                     node_attr = layer.forward_multigroup(
                         node_attr,
                         [
-                            (lig_src, lig_dst_u, g0_attr, lig_edge_sh, lig_mask),
-                            (lr_src_u, lr_dst_u, g1_attr, lr_edge_sh, lr_mask),
-                            (rec_src_u, rec_dst_u, g2_attr, rec_edge_sh, rec_mask),
-                            (rl_src, rl_dst_u, g3_attr, rl_edge_sh, rl_mask),
+                            (lig_edges.src, lig_dst_u, g0_attr, lig_edge_sh, lig_edges.mask),
+                            (lr_src_u, lr_dst_u, g1_attr, lr_edge_sh, lr_edges.mask),
+                            (rec_src_u, rec_dst_u, g2_attr, rec_edge_sh, rec_edges.mask),
+                            (rl_edges.src, rl_dst_u, g3_attr, rl_edge_sh, rl_edges.mask),
                         ],
                         out_nodes=n_total,
                     )
                 else:
-                    all_src = mx.concatenate([lig_src, lr_src_u, rec_src_u, rl_src], axis=0)
+                    all_src = mx.concatenate(
+                        [lig_edges.src, lr_src_u, rec_src_u, rl_edges.src], axis=0
+                    )
                     all_dst = mx.concatenate(
                         [lig_dst_u, lr_dst_u, rec_dst_u, rl_dst_u], axis=0
                     )
@@ -1288,7 +1157,7 @@ class DiffDockScoreModel(nn.Module):
                         [lig_edge_sh, lr_edge_sh, rec_edge_sh, rl_edge_sh], axis=0
                     )
                     all_mask = mx.concatenate(
-                        [lig_mask, lr_mask, rec_mask, rl_mask], axis=0
+                        [lig_edges.mask, lr_edges.mask, rec_edges.mask, rl_edges.mask], axis=0
                     )
                     node_attr = layer.forward_single(
                         node_attr,
@@ -1304,17 +1173,17 @@ class DiffDockScoreModel(nn.Module):
                     node_attr = layer.forward_multigroup(
                         node_attr,
                         [
-                            (lig_src, lig_dst_u, g0_attr, lig_edge_sh, lig_mask),
-                            (lr_src_u, lr_dst_u, g1_attr, lr_edge_sh, lr_mask),
+                            (lig_edges.src, lig_dst_u, g0_attr, lig_edge_sh, lig_edges.mask),
+                            (lr_src_u, lr_dst_u, g1_attr, lr_edge_sh, lr_edges.mask),
                         ],
                         out_nodes=n_total,
                     )
                 else:
-                    all_src = mx.concatenate([lig_src, lr_src_u], axis=0)
+                    all_src = mx.concatenate([lig_edges.src, lr_src_u], axis=0)
                     all_dst = mx.concatenate([lig_dst_u, lr_dst_u], axis=0)
                     all_attr = mx.concatenate([g0_attr, g1_attr], axis=0)
                     all_sh = mx.concatenate([lig_edge_sh, lr_edge_sh], axis=0)
-                    all_mask = mx.concatenate([lig_mask, lr_mask], axis=0)
+                    all_mask = mx.concatenate([lig_edges.mask, lr_edges.mask], axis=0)
                     node_attr = layer.forward_single(
                         node_attr,
                         all_src,
@@ -1333,132 +1202,24 @@ class DiffDockScoreModel(nn.Module):
 
         lig_node_attr = node_attr[:n_lig]
 
-        # 4. Translation & rotation readout (center_conv -> 2x1o + 2x1e)
-        if num_graphs == 1:
-            center_pos = mx.mean(lig_pos, axis=0, keepdims=True)
-            center_vec = lig_pos - center_pos
-            center_dst = mx.zeros((n_lig,), dtype=mx.int32)
-        else:
-            assert lig_batch is not None
-            center_pos = scatter_mean(lig_pos, lig_batch, dim_size=num_graphs)
-            center_vec = lig_pos - center_pos[lig_batch]
-            center_dst = lig_batch
-        center_dist = mx.sqrt(mx.sum(center_vec * center_vec, axis=-1))
-        center_edge_attr = self.center_edge_embedding(
-            mx.concatenate(
-                [self.center_distance_expansion(center_dist), lig_node_sigma_emb],
-                axis=1,
-            )
-        )
-        if self.fixed_center_conv:
-            center_edge_attr = mx.concatenate(
-                [center_edge_attr, lig_node_attr[:, : self.ns]], axis=1
-            )
-        elif num_graphs == 1:
-            center_edge_attr = mx.concatenate(
-                [
-                    center_edge_attr,
-                    mx.broadcast_to(lig_node_attr[0:1, : self.ns], (n_lig, self.ns)),
-                ],
-                axis=1,
-            )
-        else:
-            assert lig_batch is not None
-            n_lig_per = n_lig // num_graphs
-            first_idx = mx.arange(num_graphs, dtype=mx.int32) * n_lig_per
-            center_edge_attr = mx.concatenate(
-                [center_edge_attr, lig_node_attr[first_idx, : self.ns][lig_batch]],
-                axis=1,
-            )
-        center_edge_sh = o3.spherical_harmonics(
-            self.sh_irreps, center_vec, normalize=True, normalization="component"
-        )
-        center_src = mx.arange(n_lig, dtype=mx.int32)
-        global_pred = self.final_conv.forward_single(
+        # 4 & 5. Translation, rotation & torsion score readouts
+        tr_pred, rot_pred, tor_pred = self._run_score_readout(
             lig_node_attr,
-            center_src,
-            center_dst,
-            center_edge_attr,
-            center_edge_sh,
-            out_nodes=num_graphs,
+            lig_pos,
+            lig_node_sigma_emb,
+            graph_sigma_emb,
+            tr_sigma,
+            so3_score_norm,
+            torus_score_norm,
+            n_lig=n_lig,
+            num_graphs=num_graphs,
+            lig_batch=lig_batch,
+            has_torsion=has_torsion,
+            tor_bonds=tor_bonds,
+            tor_edges=tor_edges,
+            n_rot_bonds=n_rot_bonds,
+            intermediates=intermediates if capture_intermediates else None,
         )
-        if capture_intermediates:
-            intermediates["global_pred"] = global_pred
-
-        tr_pred = global_pred[:, :3] + (global_pred[:, 6:9] if not self.odd_parity else 0.0)
-        rot_pred = global_pred[:, 3:6] + (
-            global_pred[:, 9:12] if not self.odd_parity else 0.0
-        )
-
-        graph_sigma_b = (
-            graph_sigma_emb
-            if num_graphs == 1
-            else mx.broadcast_to(graph_sigma_emb, (num_graphs, self.sigma_embed_dim))
-        )
-        tr_norm = mx.sqrt(mx.sum(tr_pred * tr_pred, axis=1, keepdims=True))
-        tr_pred = (
-            tr_pred
-            / tr_norm
-            * self.tr_final_layer(mx.concatenate([tr_norm, graph_sigma_b], axis=1))
-        )
-        rot_norm = mx.sqrt(mx.sum(rot_pred * rot_pred, axis=1, keepdims=True))
-        rot_pred = (
-            rot_pred
-            / rot_norm
-            * self.rot_final_layer(mx.concatenate([rot_norm, graph_sigma_b], axis=1))
-        )
-
-        if self.scale_by_sigma:
-            tr_pred = tr_pred / tr_sigma.reshape(1, 1)
-            rot_pred = rot_pred * so3_score_norm.reshape(1, 1)
-
-        # 5. Torsion readout (with clean rigid-ligand guard when n_rot_bonds == 0)
-        if self.no_torsion or not has_torsion or n_rot_bonds == 0:
-            tor_pred = mx.zeros((0,), dtype=mx.float32)
-        else:
-            assert tor_bonds is not None
-            assert tor_src is not None
-            assert tor_dst is not None
-            assert tor_dst_gather is not None
-            assert tor_vec is not None
-            assert tor_dist is not None
-            assert tor_mask is not None
-
-            tor_bond_vec = lig_pos[tor_bonds[1]] - lig_pos[tor_bonds[0]]
-            tor_bond_attr = lig_node_attr[tor_bonds[0]] + lig_node_attr[tor_bonds[1]]
-            tor_bonds_sh = o3.spherical_harmonics(
-                "2e", tor_bond_vec, normalize=True, normalization="component"
-            )
-            tor_edge_sh_raw = o3.spherical_harmonics(
-                self.sh_irreps, tor_vec, normalize=True, normalization="component"
-            )
-            tor_edge_sh = self.final_tp_tor(
-                tor_edge_sh_raw, tor_bonds_sh[tor_dst_gather]
-            )
-            tor_edge_attr = self.final_edge_embedding(
-                self.lig_distance_expansion(tor_dist)
-            )
-            tor_edge_attr = mx.concatenate(
-                [
-                    tor_edge_attr,
-                    lig_node_attr[tor_src, : self.ns],
-                    tor_bond_attr[tor_dst_gather, : self.ns],
-                ],
-                axis=1,
-            )
-            tor_pred = self.tor_bond_conv.forward_single(
-                lig_node_attr,
-                tor_src,
-                tor_dst,
-                tor_edge_attr,
-                tor_edge_sh,
-                out_nodes=n_rot_bonds,
-                reduce="mean",
-                edge_mask=tor_mask,
-            )
-            tor_pred = self.tor_final_layer(tor_pred).squeeze(axis=1)
-            if self.scale_by_sigma:
-                tor_pred = tor_pred * mx.sqrt(torus_score_norm)
 
         if capture_intermediates:
             return tr_pred, rot_pred, tor_pred, intermediates
@@ -1478,45 +1239,25 @@ class DiffDockScoreModel(nn.Module):
             and inputs.rec_cache is not None
             and inputs.rec_cache.num_residues * num_graphs == n_rec
         )
-        has_torsion = (not self.no_torsion) and (n_rot_bonds > 0) and (
-            inputs.tor_edges is not None
+        has_torsion = (
+            (not self.no_torsion)
+            and (n_rot_bonds > 0)
+            and (inputs.tor_edges is not None)
         )
 
-        if inputs.lig_edges.edge_attr is None:
-            raise ValueError("inputs.lig_edges.edge_attr must not be None")
-        base_tensors: list[mx.array] = [
-            inputs.lig_x,
-            inputs.lig_pos,
-            inputs.rec_x,
-            inputs.lig_edges.edge_src,
-            inputs.lig_edges.edge_dst,
-            inputs.lig_edges.edge_dst_gather,
-            inputs.lig_edges.edge_vec,
-            inputs.lig_edges.edge_dist,
-            inputs.lig_edges.edge_mask,
-            inputs.lig_edges.edge_attr,
-            inputs.rec_edges.edge_src,
-            inputs.rec_edges.edge_dst,
-            inputs.rec_edges.edge_dst_gather,
-            inputs.rec_edges.edge_vec,
-            inputs.rec_edges.edge_dist,
-            inputs.rec_edges.edge_mask,
-            inputs.lr_edges.edge_src,
-            inputs.lr_edges.edge_dst,
-            inputs.lr_edges.edge_dst_gather,
-            inputs.lr_edges.edge_vec,
-            inputs.lr_edges.edge_dist,
-            inputs.lr_edges.edge_mask,
-            inputs.rl_edges.edge_src,
-            inputs.rl_edges.edge_dst,
-            inputs.rl_edges.edge_dst_gather,
-            inputs.rl_edges.edge_vec,
-            inputs.rl_edges.edge_mask,
-            mx.array([inputs.t_tr], dtype=mx.float32),
-            mx.array(inputs.tr_sigma, dtype=mx.float32),
-            mx.array(inputs.so3_score_norm, dtype=mx.float32),
-            mx.array(inputs.torus_score_norm, dtype=mx.float32),
-        ]
+        base_tensors: list[mx.array] = [inputs.lig_x, inputs.lig_pos, inputs.rec_x]
+        base_tensors.extend(_pack_edges(inputs.lig_edges, include_attr=True))
+        base_tensors.extend(_pack_edges(inputs.rec_edges))
+        base_tensors.extend(_pack_edges(inputs.lr_edges))
+        base_tensors.extend(_pack_edges(inputs.rl_edges, include_dist=False))
+        base_tensors.extend(
+            [
+                mx.array([inputs.t_tr], dtype=mx.float32),
+                mx.array(inputs.tr_sigma, dtype=mx.float32),
+                mx.array(inputs.so3_score_norm, dtype=mx.float32),
+                mx.array(inputs.torus_score_norm, dtype=mx.float32),
+            ]
+        )
         if use_rec_cache:
             assert inputs.rec_cache is not None
             if num_graphs == 1:
@@ -1531,17 +1272,8 @@ class DiffDockScoreModel(nn.Module):
                 base_tensors.append(inputs.rec_cache.rec_node_attr)
         if has_torsion:
             assert inputs.tor_edges is not None
-            base_tensors.extend(
-                [
-                    inputs.tor_bonds,
-                    inputs.tor_edges.edge_src,
-                    inputs.tor_edges.edge_dst,
-                    inputs.tor_edges.edge_dst_gather,
-                    inputs.tor_edges.edge_vec,
-                    inputs.tor_edges.edge_dist,
-                    inputs.tor_edges.edge_mask,
-                ]
-            )
+            base_tensors.append(inputs.tor_bonds)
+            base_tensors.extend(_pack_edges(inputs.tor_edges))
         if num_graphs > 1:
             base_tensors.append(
                 validate_lig_batch(inputs.lig_batch, num_graphs=num_graphs, n_lig=n_lig)
@@ -1558,17 +1290,19 @@ class DiffDockScoreModel(nn.Module):
     def _dispatch_flat(
         self,
         flat_args: tuple[mx.array, ...],
+        meta: tuple[int, int, int, int, bool, bool],
         *,
-        num_graphs: int,
-        n_lig: int,
-        n_rec: int,
-        n_rot_bonds: int,
-        use_rec_cache: bool,
-        has_torsion: bool,
         capture_intermediates: bool = False,
     ):
-        core = flat_args[:31]
-        cursor = 31
+        num_graphs, n_lig, n_rec, n_rot_bonds, use_rec_cache, has_torsion = meta
+        lig_x, lig_pos, rec_x = flat_args[0], flat_args[1], flat_args[2]
+        lig_edges, cursor = _unpack_edges(flat_args, 3, include_attr=True)
+        rec_edges, cursor = _unpack_edges(flat_args, cursor)
+        lr_edges, cursor = _unpack_edges(flat_args, cursor)
+        rl_edges, cursor = _unpack_edges(flat_args, cursor, include_dist=False)
+        t_tr, tr_sigma, so3_score_norm, torus_score_norm = flat_args[cursor : cursor + 4]
+        cursor += 4
+
         if use_rec_cache:
             if num_graphs == 1:
                 cached_rec_node, cached_rec_edge, cached_rec_sh = flat_args[
@@ -1583,19 +1317,27 @@ class DiffDockScoreModel(nn.Module):
             cached_rec_node = cached_rec_edge = cached_rec_sh = None
 
         if has_torsion:
-            tor_bonds, tor_src, tor_dst, tor_dst_g, tor_vec, tor_dist, tor_mask = (
-                flat_args[cursor : cursor + 7]
-            )
-            cursor += 7
+            tor_bonds: mx.array | None = flat_args[cursor]
+            tor_edges: _EdgeTensors | None
+            tor_edges, cursor = _unpack_edges(flat_args, cursor + 1)
         else:
-            tor_bonds = tor_src = tor_dst = tor_dst_g = tor_vec = tor_dist = tor_mask = (
-                None
-            )
+            tor_bonds = None
+            tor_edges = None
 
         lig_batch = flat_args[cursor] if num_graphs > 1 else None
 
         return self._forward_core(
-            *core,
+            lig_x,
+            lig_pos,
+            rec_x,
+            lig_edges,
+            rec_edges,
+            lr_edges,
+            rl_edges,
+            t_tr,
+            tr_sigma,
+            so3_score_norm,
+            torus_score_norm,
             n_lig=n_lig,
             n_rec=n_rec,
             use_rec_cache=use_rec_cache,
@@ -1606,12 +1348,7 @@ class DiffDockScoreModel(nn.Module):
             cached_rec_sh=cached_rec_sh,
             has_torsion=has_torsion,
             tor_bonds=tor_bonds,
-            tor_src=tor_src,
-            tor_dst=tor_dst,
-            tor_dst_gather=tor_dst_g,
-            tor_vec=tor_vec,
-            tor_dist=tor_dist,
-            tor_mask=tor_mask,
+            tor_edges=tor_edges,
             n_rot_bonds=n_rot_bonds,
             capture_intermediates=capture_intermediates,
         )
@@ -1628,16 +1365,8 @@ class DiffDockScoreModel(nn.Module):
             and ``(B * K,)`` (or 4-tuple including intermediates when requested).
         """
         flat_args, meta = self._unpack_inputs(inputs)
-        num_graphs, n_lig, n_rec, n_rot_bonds, use_rec_cache, has_torsion = meta
         return self._dispatch_flat(
-            flat_args,
-            num_graphs=num_graphs,
-            n_lig=n_lig,
-            n_rec=n_rec,
-            n_rot_bonds=n_rot_bonds,
-            use_rec_cache=use_rec_cache,
-            has_torsion=has_torsion,
-            capture_intermediates=return_intermediates,
+            flat_args, meta, capture_intermediates=return_intermediates
         )
 
     def compiled_forward(
@@ -1646,39 +1375,17 @@ class DiffDockScoreModel(nn.Module):
         """
         Run an ``mx.compile``-accelerated forward pass on bucket-padded ``ScoreModelInputs``.
 
+        Falls back to eager :meth:`__call__` when ``self.training`` is ``True`` so
+        BatchNorm running statistics and Dropout RNG state execute accurately.
+
         :param inputs: Bucket-padded ``ScoreModelInputs`` for ``B >= 1`` poses.
         :return: Tuple ``(tr_score, rot_score, tor_score)`` of shapes ``(B, 3)``, ``(B, 3)``,
             and ``(B * K,)`` (or ``(0,)`` when rigid).
         """
+        if self.training:
+            return self(inputs)
         flat_args, meta = self._unpack_inputs(inputs)
-        num_graphs, n_lig, n_rec, n_rot_bonds, use_rec_cache, has_torsion = meta
-        cache_key: tuple[Any, ...] = (
-            (n_lig, n_rec, n_rot_bonds, use_rec_cache, has_torsion)
-            if num_graphs == 1
-            else (num_graphs, n_lig, n_rec, n_rot_bonds, use_rec_cache, has_torsion)
-        )
-        compiled_fn = self._compiled_cache.get(cache_key)
-        if compiled_fn is not None:
-            self._compiled_cache.move_to_end(cache_key)
-        else:
-
-            def _fn(*args: mx.array):
-                return self._dispatch_flat(
-                    args,
-                    num_graphs=num_graphs,
-                    n_lig=n_lig,
-                    n_rec=n_rec,
-                    n_rot_bonds=n_rot_bonds,
-                    use_rec_cache=use_rec_cache,
-                    has_torsion=has_torsion,
-                    capture_intermediates=False,
-                )
-
-            compiled_fn = mx.compile(_fn, inputs=self.state)
-            self._compiled_cache[cache_key] = compiled_fn
-            if len(self._compiled_cache) > _COMPILED_CACHE_MAXSIZE:
-                self._compiled_cache.popitem(last=False)
-        return compiled_fn(*flat_args)
+        return self._run_compiled_forward(flat_args, meta)
 
 
 __all__ = [

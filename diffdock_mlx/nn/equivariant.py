@@ -148,9 +148,16 @@ class EquivariantBatchNorm(nn.Module):
         return x * scale_vec
 
     def _train_forward(self, x: mx.array) -> mx.array:
-        """Training-mode batch normalization forward pass matching PyTorch ``e3nn.nn.BatchNorm``."""
+        """
+        Training-mode batch normalization forward pass matching PyTorch ``e3nn.nn.BatchNorm``.
+
+        :param x: Input tensor of shape ``(batch, ..., irreps.dim)``.
+        :return: Equivariantly normalized tensor with the same shape as ``x``.
+        """
         orig_shape = x.shape
         batch = orig_shape[0]
+        if batch == 0 or x.size == 0:
+            return x
         dim_total = orig_shape[-1]
         reshaped = x.reshape(batch, -1, dim_total)
         sample_count = reshaped.shape[1]
@@ -311,13 +318,20 @@ def sinusoidal_embedding(
     Sinusoidal diffusion timestep embedding matching ``utils/diffusion_utils.py``.
 
     :param timesteps: 1D MLX array of scaled timesteps.
-    :param embedding_dim: Output embedding width.
-    :param max_positions: Maximum sinusoidal wavelength base.
+    :param embedding_dim: Output embedding width (must be ``>= 4``).
+    :param max_positions: Maximum sinusoidal wavelength base (must be finite and ``> 0``).
     :return: Float32 embedding array of shape ``(len(timesteps), embedding_dim)``.
-    :raises ValueError: If ``timesteps`` is not 1D.
+    :raises ValueError: If ``timesteps`` is not 1D, ``embedding_dim < 4``, or
+        ``max_positions`` is non-finite or ``<= 0``.
     """
     if timesteps.ndim != 1:
         raise ValueError(f"Expected 1D timesteps tensor, got shape {timesteps.shape}")
+    if embedding_dim < 4:
+        raise ValueError(f"embedding_dim must be >= 4, got {embedding_dim}")
+    if not math.isfinite(max_positions) or max_positions <= 0.0:
+        raise ValueError(
+            f"max_positions must be finite and > 0, got {max_positions}"
+        )
     half_dim = embedding_dim // 2
     emb_step = math.log(max_positions) / (half_dim - 1)
     freqs = mx.exp(mx.arange(half_dim, dtype=mx.float32) * (-emb_step))
@@ -337,14 +351,17 @@ def get_timestep_embedding(
     Return a timestep embedding callable matching ``utils/diffusion_utils.py``.
 
     :param embedding_type: Embedding type (only ``"sinusoidal"`` is supported).
-    :param embedding_dim: Output embedding dimension.
+    :param embedding_dim: Output embedding dimension (must be ``>= 4``).
     :param embedding_scale: Multiplicative scale applied to raw timesteps.
     :return: Callable mapping a 1D timestep array to ``(N, embedding_dim)``.
+    :raises ValueError: If ``embedding_dim < 4``.
     :raises NotImplementedError: If ``embedding_type`` is unsupported.
     """
     if embedding_type == "sinusoidal":
         scale = float(embedding_scale)
         dim = int(embedding_dim)
+        if dim < 4:
+            raise ValueError(f"embedding_dim must be >= 4, got {dim}")
         return lambda x: sinusoidal_embedding(scale * x, dim)
     raise NotImplementedError(f"Unsupported embedding_type: {embedding_type!r}")
 
@@ -360,17 +377,40 @@ class GaussianSmearing(nn.Module):
     def __init__(
         self, start: float = 0.0, stop: float = 5.0, num_gaussians: int = 50
     ) -> None:
+        """
+        Initialize equally spaced Gaussian radial basis centers.
+
+        :param start: Lower distance bound for the RBF centers.
+        :param stop: Upper distance bound for the RBF centers (must differ from ``start``).
+        :param num_gaussians: Number of Gaussian basis functions (must be ``>= 2``).
+        :raises ValueError: If ``num_gaussians < 2``, ``start``/``stop`` are
+            non-finite, or ``start == stop``.
+        """
         super().__init__()
         if num_gaussians < 2:
             raise ValueError(f"num_gaussians must be >= 2, got {num_gaussians}")
         self.start = float(start)
         self.stop = float(stop)
+        if not (math.isfinite(self.start) and math.isfinite(self.stop)):
+            raise ValueError(
+                f"start and stop must be finite, got start={self.start}, stop={self.stop}"
+            )
+        if self.start == self.stop:
+            raise ValueError(
+                f"start and stop must differ, got start={self.start}, stop={self.stop}"
+            )
         self.num_gaussians = int(num_gaussians)
         step = (self.stop - self.start) / (self.num_gaussians - 1)
         self.coeff = -0.5 / (step * step)
         self._offset = mx.linspace(self.start, self.stop, self.num_gaussians)
 
     def __call__(self, dist: mx.array) -> mx.array:
+        """
+        Expand scalar distances into Gaussian radial basis features.
+
+        :param dist: Distance tensor of arbitrary shape with ``N`` elements.
+        :return: RBF feature matrix of shape ``(N, num_gaussians)``.
+        """
         diff = dist.reshape(-1, 1) - self._offset.reshape(1, -1)
         return mx.exp(self.coeff * (diff * diff))
 
@@ -878,6 +918,137 @@ def _pad_right(x: mx.array, target_dim: int) -> mx.array:
     return mx.pad(x, [(0, 0)] * (x.ndim - 1) + [(0, pad)])
 
 
+def _apply_batch_norm_with_empty_mask(
+    batch_norm: EquivariantBatchNorm,
+    x: mx.array,
+    has_edges: mx.array,
+    *,
+    fallback: mx.array,
+) -> mx.array:
+    """
+    Apply ``batch_norm`` while masking empty-edge outputs and preserving training stats.
+
+    In ``eval()`` mode this performs zero extra state operations. In ``train()``
+    mode, ``running_mean`` and ``running_var`` are restored via ``mx.where``
+    when ``has_edges`` is ``False`` so all-masked empty edges never corrupt
+    running statistics and no host ``.item()`` sync is introduced.
+
+    :param batch_norm: ``EquivariantBatchNorm`` module to evaluate.
+    :param x: Input node feature tensor of shape ``(N, dim)``.
+    :param has_edges: Scalar boolean MLX array indicating whether at least one
+        unmasked real edge is present.
+    :param fallback: Tensor returned when ``has_edges`` is ``False``.
+    :return: Normalized tensor when ``has_edges`` is ``True``, else ``fallback``.
+    """
+    if not batch_norm.training:
+        bn_out = batch_norm(x)
+        return mx.where(has_edges, bn_out, fallback)
+
+    prev_mean = batch_norm.running_mean
+    prev_var = batch_norm.running_var
+    bn_out = batch_norm(x)
+    if prev_mean.size > 0:
+        batch_norm.running_mean = mx.where(has_edges, batch_norm.running_mean, prev_mean)
+    if prev_var.size > 0:
+        batch_norm.running_var = mx.where(has_edges, batch_norm.running_var, prev_var)
+    return mx.where(has_edges, bn_out, fallback)
+
+
+def _init_tp_conv_layer(
+    layer: nn.Module,
+    in_irreps: o3.Irreps | str,
+    sh_irreps: o3.Irreps | str,
+    out_irreps: o3.Irreps | str,
+    n_edge_features: int,
+    *,
+    residual: bool,
+    batch_norm: bool,
+    dropout: float,
+    hidden_features: int | None,
+    edge_groups: int,
+    tp_weights_layers: int,
+    preserve_unsimplified_sh: bool,
+    use_custom_kernel: bool,
+    faster: bool,
+    skip_bn_if_empty: bool,
+) -> None:
+    """
+    Initialize shared attributes and submodules on a tensor-product conv layer.
+
+    Assigns ``in_irreps``, ``sh_irreps``, ``out_irreps``, ``out_size``,
+    ``residual``, ``faster``, ``skip_bn_if_empty``, ``tp``, ``fc``, and
+    ``batch_norm`` directly onto ``layer`` so ``strict=True`` parameter key
+    paths remain identical across checkpoints.
+
+    :param layer: Target conv layer instance to populate.
+    :param in_irreps: Sender node input irreps.
+    :param sh_irreps: Edge spherical harmonic irreps.
+    :param out_irreps: Receiver node output irreps.
+    :param n_edge_features: Input edge feature dimension to ``fc``.
+    :param residual: Enable residual connection flag on ``layer``.
+    :param batch_norm: Instantiate ``EquivariantBatchNorm(out_irreps)`` when ``True``.
+    :param dropout: Dropout probability inside ``fc``.
+    :param hidden_features: Hidden width of ``fc`` (defaults to ``n_edge_features``).
+    :param edge_groups: Number of edge-weight MLP blocks (``>= 1``).
+    :param tp_weights_layers: Number of linear layers in each ``fc`` block.
+    :param preserve_unsimplified_sh: Preserve unsimplified ``sh_irreps`` path ordering
+        when ``faster=False``.
+    :param use_custom_kernel: Enable custom Metal tensor-product kernels when ``faster=False``.
+    :param faster: Use ``FasterTensorProduct`` instead of ``o3.TensorProduct`` when ``True``.
+    :param skip_bn_if_empty: Skip ``batch_norm`` on zero real edges when ``True``.
+    :raises ValueError: If ``edge_groups < 1``.
+    """
+    if edge_groups < 1:
+        raise ValueError(f"edge_groups must be >= 1, got {edge_groups}")
+    layer.in_irreps = o3.Irreps(in_irreps)
+    layer.sh_irreps = o3.Irreps(sh_irreps)
+    layer.out_irreps = o3.Irreps(out_irreps)
+    layer.out_size = layer.out_irreps.dim
+    layer.residual = bool(residual)
+    layer.faster = bool(faster)
+    layer.skip_bn_if_empty = bool(skip_bn_if_empty)
+
+    hidden_dim = n_edge_features if hidden_features is None else int(hidden_features)
+    if layer.faster:
+        layer.tp = FasterTensorProduct(
+            layer.in_irreps,
+            layer.sh_irreps,
+            layer.out_irreps,
+        )
+    else:
+        layer.tp = make_fully_connected_tp(
+            layer.in_irreps,
+            layer.sh_irreps,
+            layer.out_irreps,
+            preserve_unsimplified_sh=preserve_unsimplified_sh,
+            use_custom_kernel=use_custom_kernel,
+        )
+
+    if edge_groups == 1:
+        layer.fc = make_fc_block(
+            n_edge_features,
+            hidden_dim,
+            layer.tp.weight_numel,
+            layers=tp_weights_layers,
+            dropout=dropout,
+        )
+    else:
+        layer.fc = [
+            make_fc_block(
+                n_edge_features,
+                hidden_dim,
+                layer.tp.weight_numel,
+                layers=tp_weights_layers,
+                dropout=dropout,
+            )
+            for _ in range(edge_groups)
+        ]
+
+    layer.batch_norm = (
+        EquivariantBatchNorm(layer.out_irreps) if batch_norm else None
+    )
+
+
 class TensorProductConvLayer(nn.Module):
     """Equivariant tensor-product message-passing layer for ``CGModel`` and Pocket models.
 
@@ -890,6 +1061,18 @@ class TensorProductConvLayer(nn.Module):
     - Applies ``EquivariantBatchNorm`` **before** the residual addition, with
       ``mx.compile``-safe zero-edge BN skipping when ``skip_bn_if_empty=True``.
     """
+
+    in_irreps: o3.Irreps
+    sh_irreps: o3.Irreps
+    out_irreps: o3.Irreps
+    out_size: int
+    residual: bool
+    edge_groups: int
+    faster: bool
+    skip_bn_if_empty: bool
+    tp: nn.Module
+    fc: nn.Sequential | list[nn.Sequential]
+    batch_norm: EquivariantBatchNorm | None
 
     def __init__(
         self,
@@ -927,55 +1110,26 @@ class TensorProductConvLayer(nn.Module):
         :param faster: Use ``FasterTensorProduct`` instead of ``o3.TensorProduct`` when ``True``.
         :param skip_bn_if_empty: Skip ``batch_norm`` (returning zero updates) when there are
             zero real edges (both ``edge_src.shape[0] == 0`` and all-zero ``edge_mask``).
+        :raises ValueError: If ``edge_groups < 1`` or ``tp_weights_layers < 2``.
         """
         super().__init__()
-        self.in_irreps = o3.Irreps(in_irreps)
-        self.sh_irreps = o3.Irreps(sh_irreps)
-        self.out_irreps = o3.Irreps(out_irreps)
-        self.out_size = self.out_irreps.dim
-        self.residual = bool(residual)
         self.edge_groups = int(edge_groups)
-        self.faster = bool(faster)
-        self.skip_bn_if_empty = bool(skip_bn_if_empty)
-
-        hidden_dim = n_edge_features if hidden_features is None else int(hidden_features)
-        if self.faster:
-            self.tp: nn.Module = FasterTensorProduct(
-                self.in_irreps,
-                self.sh_irreps,
-                self.out_irreps,
-            )
-        else:
-            self.tp = make_fully_connected_tp(
-                self.in_irreps,
-                self.sh_irreps,
-                self.out_irreps,
-                preserve_unsimplified_sh=preserve_unsimplified_sh,
-                use_custom_kernel=use_custom_kernel,
-            )
-
-        if self.edge_groups == 1:
-            self.fc: nn.Sequential | list[nn.Sequential] = make_fc_block(
-                n_edge_features,
-                hidden_dim,
-                self.tp.weight_numel,
-                layers=tp_weights_layers,
-                dropout=dropout,
-            )
-        else:
-            self.fc = [
-                make_fc_block(
-                    n_edge_features,
-                    hidden_dim,
-                    self.tp.weight_numel,
-                    layers=tp_weights_layers,
-                    dropout=dropout,
-                )
-                for _ in range(self.edge_groups)
-            ]
-
-        self.batch_norm = (
-            EquivariantBatchNorm(self.out_irreps) if batch_norm else None
+        _init_tp_conv_layer(
+            self,
+            in_irreps,
+            sh_irreps,
+            out_irreps,
+            n_edge_features,
+            residual=residual,
+            batch_norm=batch_norm,
+            dropout=dropout,
+            hidden_features=hidden_features,
+            edge_groups=self.edge_groups,
+            tp_weights_layers=tp_weights_layers,
+            preserve_unsimplified_sh=preserve_unsimplified_sh,
+            use_custom_kernel=use_custom_kernel,
+            faster=faster,
+            skip_bn_if_empty=skip_bn_if_empty,
         )
 
     def forward_single(
@@ -1027,12 +1181,13 @@ class TensorProductConvLayer(nn.Module):
                 raise ValueError(f"Unsupported reduce={reduce!r}")
 
             if self.batch_norm is not None:
-                bn_out = self.batch_norm(out)
                 if self.skip_bn_if_empty and edge_mask is not None:
                     has_edges = mx.sum(edge_mask) > 0
-                    out = mx.where(has_edges, bn_out, mx.zeros_like(bn_out))
+                    out = _apply_batch_norm_with_empty_mask(
+                        self.batch_norm, out, has_edges, fallback=mx.zeros_like(out)
+                    )
                 else:
-                    out = bn_out
+                    out = self.batch_norm(out)
 
         if self.residual:
             out = out + _pad_right(res_base, out.shape[-1])
@@ -1118,12 +1273,13 @@ class TensorProductConvLayer(nn.Module):
                 raise ValueError(f"Unsupported reduce={reduce!r}")
 
             if self.batch_norm is not None:
-                bn_out = self.batch_norm(out)
                 if self.skip_bn_if_empty and all_masked:
                     has_edges = mask_total > 0
-                    out = mx.where(has_edges, bn_out, mx.zeros_like(bn_out))
+                    out = _apply_batch_norm_with_empty_mask(
+                        self.batch_norm, out, has_edges, fallback=mx.zeros_like(out)
+                    )
                 else:
-                    out = bn_out
+                    out = self.batch_norm(out)
 
         if self.residual:
             out = out + _pad_right(res_base, out.shape[-1])
@@ -1167,10 +1323,22 @@ class OldTensorProductConvLayer(nn.Module):
       ``AAOldModel`` and DiffDock-Pocket instantiate every layer with ``residual=False``).
     - When ``skip_bn_if_empty=True`` (default when ``faster=True``, ``False`` by
       default when ``faster=False`` to preserve blind ``AAOldModel``), zero-edge
-      inputs return exact zeros and skip ``batch_norm`` in both eager
+      inputs skip ``batch_norm`` (preserving any pre-BN residual, or returning
+      exact zeros when ``residual=False``) in both eager
       (``edge_src.shape[0] == 0``) and ``mx.compile`` bucket-padded
       (all-zero ``edge_mask``) paths.
     """
+
+    in_irreps: o3.Irreps
+    sh_irreps: o3.Irreps
+    out_irreps: o3.Irreps
+    out_size: int
+    residual: bool
+    faster: bool
+    skip_bn_if_empty: bool
+    tp: nn.Module
+    fc: nn.Sequential
+    batch_norm: EquivariantBatchNorm | None
 
     def __init__(
         self,
@@ -1200,47 +1368,34 @@ class OldTensorProductConvLayer(nn.Module):
         :param hidden_features: Hidden width of ``fc`` (defaults to ``n_edge_features``).
         :param use_custom_kernel: Enable custom Metal tensor-product kernels when ``faster=False``.
         :param faster: Use ``FasterTensorProduct`` instead of ``o3.TensorProduct`` when ``True``.
-        :param skip_bn_if_empty: When ``True``, return exact zeros and skip ``batch_norm``
-            on empty edge sets (both ``edge_src.shape[0] == 0`` and all-zero ``edge_mask``).
+        :param skip_bn_if_empty: When ``True``, skip ``batch_norm`` on empty edge sets
+            (both ``edge_src.shape[0] == 0`` and all-zero ``edge_mask``), keeping
+            pre-BN residual additions intact (returning exact zeros when ``residual=False``).
             Defaults to ``faster`` (``False`` for blind ``AAOldModel``, ``True`` for Pocket
             ``faster=True`` layers).
         :param preserve_unsimplified_sh: Preserve unsimplified ``sh_irreps`` path ordering
             when ``faster=False``.
         """
         super().__init__()
-        self.in_irreps = o3.Irreps(in_irreps)
-        self.sh_irreps = o3.Irreps(sh_irreps)
-        self.out_irreps = o3.Irreps(out_irreps)
-        self.out_size = self.out_irreps.dim
-        self.residual = bool(residual)
-        self.faster = bool(faster)
-        self.skip_bn_if_empty = (
-            self.faster if skip_bn_if_empty is None else bool(skip_bn_if_empty)
-        )
-        hidden_dim = n_edge_features if hidden_features is None else int(hidden_features)
-
-        if self.faster:
-            self.tp: nn.Module = FasterTensorProduct(
-                self.in_irreps,
-                self.sh_irreps,
-                self.out_irreps,
-            )
-        else:
-            self.tp = make_fully_connected_tp(
-                self.in_irreps,
-                self.sh_irreps,
-                self.out_irreps,
-                preserve_unsimplified_sh=preserve_unsimplified_sh,
-                use_custom_kernel=use_custom_kernel,
-            )
-        self.fc = nn.Sequential(
-            nn.Linear(n_edge_features, hidden_dim),
-            nn.ReLU(),
-            nn.Dropout(dropout),
-            nn.Linear(hidden_dim, self.tp.weight_numel),
-        )
-        self.batch_norm = (
-            EquivariantBatchNorm(self.out_irreps) if batch_norm else None
+        faster_flag = bool(faster)
+        _init_tp_conv_layer(
+            self,
+            in_irreps,
+            sh_irreps,
+            out_irreps,
+            n_edge_features,
+            residual=residual,
+            batch_norm=batch_norm,
+            dropout=dropout,
+            hidden_features=hidden_features,
+            edge_groups=1,
+            tp_weights_layers=2,
+            preserve_unsimplified_sh=preserve_unsimplified_sh,
+            use_custom_kernel=use_custom_kernel,
+            faster=faster_flag,
+            skip_bn_if_empty=(
+                faster_flag if skip_bn_if_empty is None else bool(skip_bn_if_empty)
+            ),
         )
 
     def __call__(
@@ -1276,11 +1431,9 @@ class OldTensorProductConvLayer(nn.Module):
 
         if edge_src.shape[0] == 0:
             out = mx.zeros((n_out, self.out_size), dtype=sender_attr.dtype)
-            if self.skip_bn_if_empty:
-                return out
             if self.residual:
                 out = out + _pad_right(res_base, out.shape[-1])
-            if self.batch_norm is not None:
+            if self.batch_norm is not None and not self.skip_bn_if_empty:
                 out = self.batch_norm(out)
             return out.astype(sender_attr.dtype)
 
@@ -1296,11 +1449,13 @@ class OldTensorProductConvLayer(nn.Module):
         if self.residual:
             out = out + _pad_right(res_base, out.shape[-1])
         if self.batch_norm is not None:
-            out = self.batch_norm(out)
-
-        if self.skip_bn_if_empty and edge_mask is not None:
-            has_edges = mx.sum(edge_mask) > 0
-            out = mx.where(has_edges, out, mx.zeros_like(out))
+            if self.skip_bn_if_empty and edge_mask is not None:
+                has_edges = mx.sum(edge_mask) > 0
+                out = _apply_batch_norm_with_empty_mask(
+                    self.batch_norm, out, has_edges, fallback=out
+                )
+            else:
+                out = self.batch_norm(out)
         return out.astype(sender_attr.dtype)
 
 

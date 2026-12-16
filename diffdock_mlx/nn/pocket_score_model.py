@@ -10,7 +10,6 @@ Runtime zero-PyTorch guarantee: this module never imports ``torch`` or ``torch_g
 
 from __future__ import annotations
 
-from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -20,31 +19,29 @@ import numpy as np
 from e3nn_mlx import o3
 from mlx import nn
 
-from diffdock_mlx.featurization.graph import (
-    AllAtomScoreStepGraph,
-    PaddedEdges,
-    pad_diffdock_edges,
-)
+from diffdock_mlx.featurization.graph import AllAtomScoreStepGraph, PaddedEdges
 from diffdock_mlx.featurization.ligand import LigandData
+from diffdock_mlx.nn._mixins import (
+    _AllAtomBackboneMixin,
+    _collate_all_atom_graphs,
+    _CompiledModelMixin,
+    _EdgeTensors,
+    _pack_all_atom_edges,
+    _pack_edges,
+    _pad_all_atom_edges,
+    _prepare_torsion_edges,
+    _resolve_rec_x,
+    _ScoreReadoutMixin,
+    _unpack_all_atom_edges,
+    _unpack_edges,
+)
 from diffdock_mlx.nn.equivariant import (
     IN_LIG_EDGE_FEATURES,
-    LIG_FEATURE_DIMS,
-    REC_ATOM_FEATURE_DIMS,
-    REC_RESIDUE_FEATURE_DIMS,
-    AtomEncoder,
-    GaussianSmearing,
-    OldAtomEncoder,
     OldTensorProductConvLayer,
-    _pad_right,
-    get_irrep_seq,
     get_timestep_embedding,
     resolve_lm_config,
-    scatter_mean,
-    unsimplified_full_tp_irreps,
     validate_lig_batch,
 )
-
-_COMPILED_CACHE_MAXSIZE: int = 16
 
 ScoreNormOverride = (
     tuple[float | None, float | None] | Mapping[str, float | None] | float | None
@@ -279,40 +276,26 @@ def prepare_all_atom_score_inputs(
     rec_pos_np = np.asarray(rec_pos, dtype=np.float32)
     atom_pos_np = np.asarray(atom_pos, dtype=np.float32)
 
-    lig_ei = np.asarray(lig_edge_index, dtype=np.int64).reshape(2, -1)
-    lig_ea = np.asarray(lig_edge_attr, dtype=np.float32)
-    rec_ei = np.asarray(rec_edge_index, dtype=np.int64).reshape(2, -1)
-    atom_ei = np.asarray(atom_edge_index, dtype=np.int64).reshape(2, -1)
-    lr_ei = np.asarray(lr_edge_index, dtype=np.int64).reshape(2, -1)
-    la_ei = np.asarray(la_edge_index, dtype=np.int64).reshape(2, -1)
-    ar_ei = np.asarray(ar_edge_index, dtype=np.int64).reshape(2, -1)
-    tor_b = np.asarray(tor_bonds, dtype=np.int32).reshape(2, -1)
-    tor_ei = np.asarray(tor_edge_index, dtype=np.int64).reshape(2, -1)
-
-    def _bsize(e_count: int) -> int | None:
-        if not bucket_pad:
-            return e_count
-        return None if e_count > 0 else 0
-
-    if tor_b.shape[1] > 0:
-        if tor_bond_pos is not None:
-            bond_pos = np.asarray(tor_bond_pos, dtype=np.float32)
-            expected_shape = (int(tor_b.shape[1]), 3)
-            if bond_pos.shape != expected_shape:
-                raise ValueError(
-                    f"tor_bond_pos must have shape {expected_shape}, got {bond_pos.shape}"
-                )
-        else:
-            bond_pos = (0.5 * (lig_pos_np[tor_b[0]] + lig_pos_np[tor_b[1]])).astype(np.float32)
-        tor_edges: PaddedEdges | None = pad_diffdock_edges(
-            tor_ei,
-            pos_receiver=bond_pos,
-            pos_sender=lig_pos_np,
-            bucket_size=_bsize(int(tor_ei.shape[1])),
-            as_mlx=True,
-        )
-    else:
-        tor_edges = None
+    tor_b, tor_edges = _prepare_torsion_edges(
+        lig_pos_np,
+        tor_bonds,
+        tor_edge_index,
+        tor_bond_pos,
+        bucket_pad=bucket_pad,
+    )
+    lig_edges, rec_edges, atom_edges, lr_edges, la_edges, ar_edges = _pad_all_atom_edges(
+        lig_pos_np=lig_pos_np,
+        rec_pos_np=rec_pos_np,
+        atom_pos_np=atom_pos_np,
+        lig_edge_index=lig_edge_index,
+        lig_edge_attr=lig_edge_attr,
+        rec_edge_index=rec_edge_index,
+        atom_edge_index=atom_edge_index,
+        lr_edge_index=lr_edge_index,
+        la_edge_index=la_edge_index,
+        ar_edge_index=ar_edge_index,
+        bucket_pad=bucket_pad,
+    )
 
     so3_sn, torus_sn = _resolve_pocket_score_norms(
         rot_sigma=float(rot_sigma if rot_sigma is not None else 1.0),
@@ -327,49 +310,12 @@ def prepare_all_atom_score_inputs(
         lig_pos=mx.array(lig_pos_np),
         rec_x=mx.array(np.asarray(rec_x, dtype=np.float32)),
         atom_x=mx.array(np.asarray(atom_x, dtype=np.float32)),
-        lig_edges=pad_diffdock_edges(
-            lig_ei,
-            pos_receiver=lig_pos_np,
-            pos_sender=lig_pos_np,
-            edge_attr=lig_ea,
-            bucket_size=_bsize(int(lig_ei.shape[1])),
-            as_mlx=True,
-        ),
-        rec_edges=pad_diffdock_edges(
-            rec_ei,
-            pos_receiver=rec_pos_np,
-            pos_sender=rec_pos_np,
-            bucket_size=_bsize(int(rec_ei.shape[1])),
-            as_mlx=True,
-        ),
-        atom_edges=pad_diffdock_edges(
-            atom_ei,
-            pos_receiver=atom_pos_np,
-            pos_sender=atom_pos_np,
-            bucket_size=_bsize(int(atom_ei.shape[1])),
-            as_mlx=True,
-        ),
-        lr_edges=pad_diffdock_edges(
-            lr_ei,
-            pos_receiver=lig_pos_np,
-            pos_sender=rec_pos_np,
-            bucket_size=_bsize(int(lr_ei.shape[1])),
-            as_mlx=True,
-        ),
-        la_edges=pad_diffdock_edges(
-            la_ei,
-            pos_receiver=lig_pos_np,
-            pos_sender=atom_pos_np,
-            bucket_size=_bsize(int(la_ei.shape[1])),
-            as_mlx=True,
-        ),
-        ar_edges=pad_diffdock_edges(
-            ar_ei,
-            pos_receiver=atom_pos_np,
-            pos_sender=rec_pos_np,
-            bucket_size=_bsize(int(ar_ei.shape[1])),
-            as_mlx=True,
-        ),
+        lig_edges=lig_edges,
+        rec_edges=rec_edges,
+        atom_edges=atom_edges,
+        lr_edges=lr_edges,
+        la_edges=la_edges,
+        ar_edges=ar_edges,
         tor_bonds=mx.array(tor_b),
         tor_edges=tor_edges,
         t_tr=float(t_tr),
@@ -419,21 +365,9 @@ def prepare_all_atom_score_inputs_from_graph(
     :raises ValueError: If neither ``esm_embeddings`` nor ``full_rec_x`` is provided.
     """
     del t_rot, t_tor
-    if full_rec_x is not None:
-        rec_x = (
-            full_rec_x
-            if step_graph.all_residues_kept
-            else full_rec_x[step_graph.residues_to_keep]
-        )
-    else:
-        if esm_embeddings is None:
-            raise ValueError("Either esm_embeddings or full_rec_x must be provided")
-        kept_esm = np.asarray(esm_embeddings, dtype=np.float32)[
-            step_graph.residues_to_keep
-        ]
-        rec_x = np.concatenate(
-            [step_graph.rec_residue_features.astype(np.float32), kept_esm], axis=1
-        )
+    rec_x = _resolve_rec_x(
+        step_graph, full_rec_x=full_rec_x, esm_embeddings=esm_embeddings
+    )
     return prepare_all_atom_score_inputs(
         lig_x=ligand.atom_features,
         lig_pos=step_graph.lig_pos,
@@ -521,146 +455,31 @@ def prepare_all_atom_score_inputs_batch(
             bucket_pad=bucket_pad,
         )
 
-    lig_x_single = np.asarray(ligand.atom_features, dtype=np.float32)
-    n_lig_single = int(lig_x_single.shape[0])
-    k_rot = int(step_graphs[0].tor_bonds.shape[1])
-    esm_np = np.asarray(esm_embeddings, dtype=np.float32) if esm_embeddings is not None else None
-
-    lig_pos_parts: list[np.ndarray] = []
-    rec_x_parts: list[np.ndarray] = []
-    rec_pos_parts: list[np.ndarray] = []
-    atom_x_parts: list[np.ndarray] = []
-    atom_pos_parts: list[np.ndarray] = []
-    lig_ei_parts: list[np.ndarray] = []
-    lig_ea_parts: list[np.ndarray] = []
-    rec_ei_parts: list[np.ndarray] = []
-    atom_ei_parts: list[np.ndarray] = []
-    lr_ei_parts: list[np.ndarray] = []
-    la_ei_parts: list[np.ndarray] = []
-    ar_ei_parts: list[np.ndarray] = []
-    tor_b_parts: list[np.ndarray] = []
-    tor_bond_pos_parts: list[np.ndarray] = []
-    tor_ei_parts: list[np.ndarray] = []
-    has_tor_bond_pos = True
-
-    rec_off = 0
-    atom_off = 0
-
-    for b, g in enumerate(step_graphs):
-        g_lig_pos = np.asarray(g.lig_pos, dtype=np.float32)
-        if int(g_lig_pos.shape[0]) != n_lig_single:
-            raise ValueError(
-                f"Expected {n_lig_single} ligand atoms for pose {b}, got {g_lig_pos.shape[0]}"
-            )
-        if int(g.tor_bonds.shape[1]) != k_rot:
-            raise ValueError(
-                f"Expected {k_rot} rotatable bonds for pose {b}, got {g.tor_bonds.shape[1]}"
-            )
-        lig_off = b * n_lig_single
-        g_rec_pos = np.asarray(g.rec_pos, dtype=np.float32)
-        g_atom_pos = np.asarray(g.atom_pos, dtype=np.float32)
-        n_rec_g = int(g_rec_pos.shape[0])
-        n_atom_g = int(g_atom_pos.shape[0])
-
-        if full_rec_x is not None:
-            rec_x_g = (
-                full_rec_x if g.all_residues_kept else full_rec_x[g.residues_to_keep]
-            )
-        else:
-            if esm_np is None:
-                raise ValueError("Either esm_embeddings or full_rec_x must be provided")
-            rec_x_g = np.concatenate(
-                [
-                    g.rec_residue_features.astype(np.float32),
-                    esm_np[g.residues_to_keep],
-                ],
-                axis=1,
-            )
-
-        lig_pos_parts.append(g_lig_pos)
-        rec_x_parts.append(np.asarray(rec_x_g, dtype=np.float32))
-        rec_pos_parts.append(g_rec_pos)
-        atom_x_parts.append(np.asarray(g.atom_features, dtype=np.float32))
-        atom_pos_parts.append(g_atom_pos)
-
-        lig_ei_g = np.asarray(g.lig_edge_index, dtype=np.int64).reshape(2, -1)
-        lig_ei_parts.append(lig_ei_g + lig_off)
-        lig_ea_parts.append(np.asarray(g.lig_edge_attr, dtype=np.float32))
-
-        rec_ei_g = np.asarray(g.rec_edge_index, dtype=np.int64).reshape(2, -1)
-        rec_ei_parts.append(rec_ei_g + rec_off)
-
-        atom_ei_g = np.asarray(g.atom_edge_index, dtype=np.int64).reshape(2, -1)
-        atom_ei_parts.append(atom_ei_g + atom_off)
-
-        lr_ei_g = np.asarray(g.lr_edge_index, dtype=np.int64).reshape(2, -1)
-        lr_ei_parts.append(
-            np.stack([lr_ei_g[0] + lig_off, lr_ei_g[1] + rec_off], axis=0)
-        )
-
-        la_ei_g = np.asarray(g.la_edge_index, dtype=np.int64).reshape(2, -1)
-        la_ei_parts.append(
-            np.stack([la_ei_g[0] + lig_off, la_ei_g[1] + atom_off], axis=0)
-        )
-
-        ar_ei_g = np.asarray(g.ar_edge_index, dtype=np.int64).reshape(2, -1)
-        ar_ei_parts.append(
-            np.stack([ar_ei_g[0] + atom_off, ar_ei_g[1] + rec_off], axis=0)
-        )
-
-        if k_rot > 0:
-            tor_off = b * k_rot
-            tor_b_g = np.asarray(g.tor_bonds, dtype=np.int32).reshape(2, -1)
-            tor_b_parts.append(tor_b_g + lig_off)
-            if has_tor_bond_pos:
-                g_tor_bond_pos = getattr(g, "tor_bond_pos", None)
-                if g_tor_bond_pos is None:
-                    has_tor_bond_pos = False
-                else:
-                    g_tor_bond_pos_np = np.asarray(g_tor_bond_pos, dtype=np.float32)
-                    if g_tor_bond_pos_np.shape != (k_rot, 3):
-                        raise ValueError(
-                            f"Expected tor_bond_pos of shape ({k_rot}, 3) for pose {b}, "
-                            f"got {g_tor_bond_pos_np.shape}"
-                        )
-                    tor_bond_pos_parts.append(g_tor_bond_pos_np)
-            tor_ei_g = np.asarray(g.tor_edge_index, dtype=np.int64).reshape(2, -1)
-            tor_ei_parts.append(
-                np.stack([tor_ei_g[0] + tor_off, tor_ei_g[1] + lig_off], axis=0)
-            )
-
-        rec_off += n_rec_g
-        atom_off += n_atom_g
-
-    if k_rot > 0:
-        tor_bonds_all = np.concatenate(tor_b_parts, axis=1)
-        tor_bond_pos_all: np.ndarray | None = (
-            np.concatenate(tor_bond_pos_parts, axis=0) if has_tor_bond_pos else None
-        )
-        tor_ei_all = np.concatenate(tor_ei_parts, axis=1)
-    else:
-        tor_bonds_all = np.zeros((2, 0), dtype=np.int32)
-        tor_bond_pos_all = None
-        tor_ei_all = np.zeros((2, 0), dtype=np.int64)
-
-    lig_batch = mx.array(np.repeat(np.arange(num_graphs, dtype=np.int32), n_lig_single))
+    batch = _collate_all_atom_graphs(
+        step_graphs,
+        ligand,
+        esm_embeddings=esm_embeddings,
+        full_rec_x=full_rec_x,
+        include_torsion=True,
+    )
+    assert batch.tor_bonds is not None and batch.tor_edge_index is not None
     return prepare_all_atom_score_inputs(
-        lig_x=np.tile(lig_x_single, (num_graphs, 1)),
-        lig_pos=np.concatenate(lig_pos_parts, axis=0),
-        rec_x=np.concatenate(rec_x_parts, axis=0),
-        rec_pos=np.concatenate(rec_pos_parts, axis=0),
-        atom_x=np.concatenate(atom_x_parts, axis=0),
-        atom_pos=np.concatenate(atom_pos_parts, axis=0),
-        lig_edge_index=np.concatenate(lig_ei_parts, axis=1),
-        lig_edge_attr=np.concatenate(lig_ea_parts, axis=0),
-        rec_edge_index=np.concatenate(rec_ei_parts, axis=1),
-        atom_edge_index=np.concatenate(atom_ei_parts, axis=1),
-        lr_edge_index=np.concatenate(lr_ei_parts, axis=1),
-        la_edge_index=np.concatenate(la_ei_parts, axis=1),
-        ar_edge_index=np.concatenate(ar_ei_parts, axis=1),
-        tor_bonds=tor_bonds_all,
-        tor_edge_index=tor_ei_all,
-        tor_bond_pos=tor_bond_pos_all,
+        lig_x=batch.lig_x,
+        lig_pos=batch.lig_pos,
+        rec_x=batch.rec_x,
+        rec_pos=batch.rec_pos,
+        atom_x=batch.atom_x,
+        atom_pos=batch.atom_pos,
+        lig_edge_index=batch.lig_edge_index,
+        lig_edge_attr=batch.lig_edge_attr,
+        rec_edge_index=batch.rec_edge_index,
+        atom_edge_index=batch.atom_edge_index,
+        lr_edge_index=batch.lr_edge_index,
+        la_edge_index=batch.la_edge_index,
+        ar_edge_index=batch.ar_edge_index,
+        tor_bonds=batch.tor_bonds,
+        tor_edge_index=batch.tor_edge_index,
+        tor_bond_pos=batch.tor_bond_pos,
         t_tr=t_tr,
         tr_sigma=tr_sigma,
         rot_sigma=rot_sigma,
@@ -670,11 +489,13 @@ def prepare_all_atom_score_inputs_batch(
         override_score_norm=override_score_norm,
         bucket_pad=bucket_pad,
         num_graphs=num_graphs,
-        lig_batch=lig_batch,
+        lig_batch=batch.lig_batch,
     )
 
 
-class DiffDockAllAtomScoreModel(nn.Module):
+class DiffDockAllAtomScoreModel(
+    _AllAtomBackboneMixin, _ScoreReadoutMixin, _CompiledModelMixin, nn.Module
+):
     """Pure-MLX DiffDock-Pocket / RLDiff all-atom rigid score model.
 
     Exact pure-MLX port of ``DiffDock-Pocket/models/all_atom_score_model.py`` for rigid
@@ -796,6 +617,8 @@ class DiffDockAllAtomScoreModel(nn.Module):
             raise NotImplementedError(
                 "asyncronous_noise_schedule=True is not supported by DiffDockAllAtomScoreModel."
             )
+        if int(num_conv_layers) < 1:
+            raise ValueError(f"num_conv_layers must be >= 1, got {num_conv_layers}")
 
         self.ns = int(ns)
         self.nv = int(nv)
@@ -837,203 +660,18 @@ class DiffDockAllAtomScoreModel(nn.Module):
             self.embedding_type, self.base_sigma_embed_dim, self.embedding_scale
         )
 
-        # Node embeddings (exact PyTorch all_atom_score_model.py attribute names)
-        if self.use_old_atom_encoder:
-            self.lig_node_embedding: nn.Module = OldAtomEncoder(
-                emb_dim=self.ns,
-                feature_dims=LIG_FEATURE_DIMS,
-                sigma_embed_dim=self.sigma_embed_dim,
-            )
-            self.rec_node_embedding: nn.Module = OldAtomEncoder(
-                emb_dim=self.ns,
-                feature_dims=REC_RESIDUE_FEATURE_DIMS,
-                sigma_embed_dim=self.sigma_embed_dim,
-                lm_embedding_type=self.lm_embedding_type,
-                lm_embedding_dim=self.lm_embedding_dim,
-            )
-            self.atom_node_embedding: nn.Module = OldAtomEncoder(
-                emb_dim=self.ns,
-                feature_dims=REC_ATOM_FEATURE_DIMS,
-                sigma_embed_dim=self.sigma_embed_dim,
-            )
-        else:
-            self.lig_node_embedding = AtomEncoder(
-                emb_dim=self.ns,
-                feature_dims=LIG_FEATURE_DIMS,
-                sigma_embed_dim=self.sigma_embed_dim,
-            )
-            self.rec_node_embedding = AtomEncoder(
-                emb_dim=self.ns,
-                feature_dims=REC_RESIDUE_FEATURE_DIMS,
-                sigma_embed_dim=self.sigma_embed_dim,
-                lm_embedding_dim=self.lm_embedding_dim,
-            )
-            self.atom_node_embedding = AtomEncoder(
-                emb_dim=self.ns,
-                feature_dims=REC_ATOM_FEATURE_DIMS,
-                sigma_embed_dim=self.sigma_embed_dim,
-            )
-
-        # Edge embeddings (6 edge families: lig, rec, atom, lr, ar, la)
-        self.lig_edge_embedding = nn.Sequential(
-            nn.Linear(
-                self.in_lig_edge_features + self.sigma_embed_dim + self.distance_embed_dim,
-                self.ns,
-            ),
-            nn.ReLU(),
-            nn.Dropout(self.dropout),
-            nn.Linear(self.ns, self.ns),
-        )
-        self.rec_edge_embedding = nn.Sequential(
-            nn.Linear(self.sigma_embed_dim + self.distance_embed_dim, self.ns),
-            nn.ReLU(),
-            nn.Dropout(self.dropout),
-            nn.Linear(self.ns, self.ns),
-        )
-        self.atom_edge_embedding = nn.Sequential(
-            nn.Linear(self.sigma_embed_dim + self.distance_embed_dim, self.ns),
-            nn.ReLU(),
-            nn.Dropout(self.dropout),
-            nn.Linear(self.ns, self.ns),
-        )
-        self.lr_edge_embedding = nn.Sequential(
-            nn.Linear(self.sigma_embed_dim + self.cross_distance_embed_dim, self.ns),
-            nn.ReLU(),
-            nn.Dropout(self.dropout),
-            nn.Linear(self.ns, self.ns),
-        )
-        self.ar_edge_embedding = nn.Sequential(
-            nn.Linear(self.sigma_embed_dim + self.distance_embed_dim, self.ns),
-            nn.ReLU(),
-            nn.Dropout(self.dropout),
-            nn.Linear(self.ns, self.ns),
-        )
-        self.la_edge_embedding = nn.Sequential(
-            nn.Linear(self.sigma_embed_dim + self.cross_distance_embed_dim, self.ns),
-            nn.ReLU(),
-            nn.Dropout(self.dropout),
-            nn.Linear(self.ns, self.ns),
-        )
-
-        # Radial basis distance expansions (constant _offset buffers outside parameters())
-        self.lig_distance_expansion = GaussianSmearing(
-            0.0, self.lig_max_radius, self.distance_embed_dim
-        )
-        self.rec_distance_expansion = GaussianSmearing(
-            0.0, self.rec_max_radius, self.distance_embed_dim
-        )
-        self.cross_distance_expansion = GaussianSmearing(
-            0.0, self.cross_max_distance, self.cross_distance_embed_dim
-        )
-
-        # DiffDock-Pocket always keeps full ns pseudoscalars (reduce_pseudoscalars=False)
-        irrep_seq = get_irrep_seq(
-            self.ns, self.nv, self.use_second_order_repr, reduce_pseudoscalars=False
-        )
-
-        # Instantiate ALL 9 * num_conv_layers (54 for L=6) convs for strict=True loading,
-        # including unused final-layer atom/receptor convs [9*(L-1)+3 .. 9*L-1].
-        self.conv_layers: list[OldTensorProductConvLayer] = []
-        for i in range(self.num_conv_layers):
-            in_ir = irrep_seq[min(i, len(irrep_seq) - 1)]
-            out_ir = irrep_seq[min(i + 1, len(irrep_seq) - 1)]
-            for _ in range(9):
-                self.conv_layers.append(
-                    OldTensorProductConvLayer(
-                        in_irreps=in_ir,
-                        sh_irreps=self.sh_irreps,
-                        out_irreps=out_ir,
-                        n_edge_features=3 * self.ns,
-                        residual=False,
-                        batch_norm=self.batch_norm,
-                        dropout=self.dropout,
-                        use_custom_kernel=use_custom_kernel,
-                        faster=self.faster,
-                        skip_bn_if_empty=True,
-                    )
-                )
-
-        # Translation & rotation readout head
-        self.center_distance_expansion = GaussianSmearing(
-            0.0, self.center_max_distance, self.distance_embed_dim
-        )
-        self.center_edge_embedding = nn.Sequential(
-            nn.Linear(self.distance_embed_dim + self.sigma_embed_dim, self.ns),
-            nn.ReLU(),
-            nn.Dropout(self.dropout),
-            nn.Linear(self.ns, self.ns),
-        )
-        self.final_conv = OldTensorProductConvLayer(
-            in_irreps=self.conv_layers[-1].out_irreps,
-            sh_irreps=self.sh_irreps,
-            out_irreps="2x1o + 2x1e" if not self.odd_parity else "1x1o + 1x1e",
-            n_edge_features=2 * self.ns,
-            residual=False,
-            dropout=self.dropout,
-            batch_norm=self.batch_norm,
+        # All-atom node/edge encoders, RBFs, and 9 * num_conv_layers convs directly on self
+        self._init_all_atom_backbone(
             use_custom_kernel=use_custom_kernel,
-            faster=self.faster,
             skip_bn_if_empty=True,
         )
-        self.tr_final_layer = nn.Sequential(
-            nn.Linear(1 + self.sigma_embed_dim, self.ns),
-            nn.Dropout(self.dropout),
-            nn.ReLU(),
-            nn.Linear(self.ns, 1),
-        )
-        self.rot_final_layer = nn.Sequential(
-            nn.Linear(1 + self.sigma_embed_dim, self.ns),
-            nn.Dropout(self.dropout),
-            nn.ReLU(),
-            nn.Linear(self.ns, 1),
-        )
 
-        # Ligand torsion readout head (standard o3.TensorProduct, faster=False)
-        if not self.no_torsion:
-            self.final_edge_embedding = nn.Sequential(
-                nn.Linear(self.distance_embed_dim, self.ns),
-                nn.ReLU(),
-                nn.Dropout(self.dropout),
-                nn.Linear(self.ns, self.ns),
-            )
-            self.final_tp_tor = o3.FullTensorProduct(
-                self.sh_irreps, "2e", use_custom_kernel=use_custom_kernel
-            )
-            tor_sh_irreps = (
-                unsimplified_full_tp_irreps(self.sh_irreps, "2e")
-                if self.use_second_order_repr
-                else self.final_tp_tor.irreps_out
-            )
-            self.tor_bond_conv = OldTensorProductConvLayer(
-                in_irreps=self.conv_layers[-1].out_irreps,
-                sh_irreps=tor_sh_irreps,
-                out_irreps=(
-                    f"{self.ns}x0o + {self.ns}x0e"
-                    if not self.odd_parity
-                    else f"{self.ns}x0o"
-                ),
-                n_edge_features=3 * self.ns,
-                residual=False,
-                dropout=self.dropout,
-                batch_norm=self.batch_norm,
-                use_custom_kernel=use_custom_kernel,
-                faster=False,
-                skip_bn_if_empty=True,
-                preserve_unsimplified_sh=self.use_second_order_repr,
-            )
-            self.tor_final_layer = nn.Sequential(
-                nn.Linear(
-                    2 * self.ns if not self.odd_parity else self.ns,
-                    self.ns,
-                    bias=False,
-                ),
-                nn.Tanh(),
-                nn.Dropout(self.dropout),
-                nn.Linear(self.ns, 1, bias=False),
-            )
-
-        # Store bounded LRU compiled-function cache outside Module dict state.
-        object.__setattr__(self, "_compiled_cache", OrderedDict())
+        # Translation/rotation and ligand torsion readout heads directly on self
+        self._init_score_readout_heads(
+            conv_cls=OldTensorProductConvLayer,
+            final_conv_faster=self.faster,
+            use_custom_kernel=use_custom_kernel,
+        )
 
     @classmethod
     def from_config(
@@ -1135,21 +773,6 @@ class DiffDockAllAtomScoreModel(nn.Module):
             use_custom_kernel=use_custom_kernel,
         )
 
-    def _clear_compiled_cache(self) -> None:
-        self._compiled_cache.clear()
-
-    def load_weights(self, file_or_weights, strict: bool = True):
-        self._clear_compiled_cache()
-        return super().load_weights(file_or_weights, strict=strict)
-
-    def eval(self):
-        self._clear_compiled_cache()
-        return super().eval()
-
-    def train(self, mode: bool = True):
-        self._clear_compiled_cache()
-        return super().train(mode)
-
     def maybe_precompute_receptor(
         self,
         rec_x: np.ndarray | mx.array | None = None,
@@ -1180,43 +803,12 @@ class DiffDockAllAtomScoreModel(nn.Module):
         lig_pos: mx.array,
         rec_x: mx.array,
         atom_x: mx.array,
-        lig_src: mx.array,
-        lig_dst: mx.array,
-        lig_dst_g: mx.array,
-        lig_vec: mx.array,
-        lig_dist: mx.array,
-        lig_mask: mx.array,
-        lig_bond_attr: mx.array,
-        rec_src: mx.array,
-        rec_dst: mx.array,
-        rec_dst_g: mx.array,
-        rec_vec: mx.array,
-        rec_dist: mx.array,
-        rec_mask: mx.array,
-        atom_src: mx.array,
-        atom_dst: mx.array,
-        atom_dst_g: mx.array,
-        atom_vec: mx.array,
-        atom_dist: mx.array,
-        atom_mask: mx.array,
-        lr_src: mx.array,
-        lr_dst: mx.array,
-        lr_dst_g: mx.array,
-        lr_vec: mx.array,
-        lr_dist: mx.array,
-        lr_mask: mx.array,
-        la_src: mx.array,
-        la_dst: mx.array,
-        la_dst_g: mx.array,
-        la_vec: mx.array,
-        la_dist: mx.array,
-        la_mask: mx.array,
-        ar_src: mx.array,
-        ar_dst: mx.array,
-        ar_dst_g: mx.array,
-        ar_vec: mx.array,
-        ar_dist: mx.array,
-        ar_mask: mx.array,
+        lig_edges: _EdgeTensors,
+        rec_edges: _EdgeTensors,
+        atom_edges: _EdgeTensors,
+        lr_edges: _EdgeTensors,
+        la_edges: _EdgeTensors,
+        ar_edges: _EdgeTensors,
         t_tr: mx.array,
         tr_sigma: mx.array,
         so3_score_norm: mx.array,
@@ -1229,471 +821,48 @@ class DiffDockAllAtomScoreModel(nn.Module):
         lig_batch: mx.array | None = None,
         has_torsion: bool = False,
         tor_bonds: mx.array | None = None,
-        tor_src: mx.array | None = None,
-        tor_dst: mx.array | None = None,
-        tor_dst_g: mx.array | None = None,
-        tor_vec: mx.array | None = None,
-        tor_dist: mx.array | None = None,
-        tor_mask: mx.array | None = None,
+        tor_edges: _EdgeTensors | None = None,
         n_rot_bonds: int = 0,
         capture_intermediates: bool = False,
     ) -> (
         tuple[mx.array, mx.array, mx.array]
         | tuple[mx.array, mx.array, mx.array, dict[str, mx.array]]
     ):
-        intermediates: dict[str, mx.array] = {}
-        if self.no_aminoacid_identities:
-            rec_x = rec_x * 0.0
-
         graph_sigma_emb = self.timestep_emb_func(t_tr)  # (1, sigma_embed_dim)
-
-        # 1. Node embeddings (exact all_atom_score_model.py:474,497,521 feature order)
-        lig_node_sigma_emb = mx.broadcast_to(
-            graph_sigma_emb, (n_lig, self.sigma_embed_dim)
-        )
-        rec_node_sigma_emb = mx.broadcast_to(
-            graph_sigma_emb, (n_rec, self.sigma_embed_dim)
-        )
-        atom_node_sigma_emb = mx.broadcast_to(
-            graph_sigma_emb, (n_atom, self.sigma_embed_dim)
-        )
-
-        lig_node_attr = self.lig_node_embedding(
-            mx.concatenate([lig_x, lig_node_sigma_emb], axis=1)
-        )
-        rec_node_attr = self.rec_node_embedding(
-            mx.concatenate([rec_x, rec_node_sigma_emb], axis=1)
-        )
-        atom_node_attr = self.atom_node_embedding(
-            mx.concatenate([atom_x, atom_node_sigma_emb], axis=1)
-        )
-        if capture_intermediates:
-            intermediates["lig_node_embedded"] = lig_node_attr
-            intermediates["rec_node_embedded"] = rec_node_attr
-            intermediates["atom_node_embedded"] = atom_node_attr
-
-        # 2. Edge embeddings (exact upstream distance expansions across all 6 families)
-        lig_edge_attr = self.lig_edge_embedding(
-            mx.concatenate(
-                [
-                    lig_bond_attr,
-                    mx.broadcast_to(
-                        graph_sigma_emb, (lig_src.shape[0], self.sigma_embed_dim)
-                    ),
-                    self.lig_distance_expansion(lig_dist),
-                ],
-                axis=1,
-            )
-        )
-        rec_edge_attr = self.rec_edge_embedding(
-            mx.concatenate(
-                [
-                    mx.broadcast_to(
-                        graph_sigma_emb, (rec_src.shape[0], self.sigma_embed_dim)
-                    ),
-                    self.rec_distance_expansion(rec_dist),
-                ],
-                axis=1,
-            )
-        )
-        atom_edge_attr = self.atom_edge_embedding(
-            mx.concatenate(
-                [
-                    mx.broadcast_to(
-                        graph_sigma_emb, (atom_src.shape[0], self.sigma_embed_dim)
-                    ),
-                    # Upstream all_atom_score_model.py:531 uses lig_distance_expansion(0..5)
-                    self.lig_distance_expansion(atom_dist),
-                ],
-                axis=1,
-            )
-        )
-        lr_edge_attr = self.lr_edge_embedding(
-            mx.concatenate(
-                [
-                    mx.broadcast_to(
-                        graph_sigma_emb, (lr_src.shape[0], self.sigma_embed_dim)
-                    ),
-                    self.cross_distance_expansion(lr_dist),
-                ],
-                axis=1,
-            )
-        )
-        la_edge_attr = self.la_edge_embedding(
-            mx.concatenate(
-                [
-                    mx.broadcast_to(
-                        graph_sigma_emb, (la_src.shape[0], self.sigma_embed_dim)
-                    ),
-                    # Upstream all_atom_score_model.py:567 uses cross_distance_expansion(0..80)
-                    self.cross_distance_expansion(la_dist),
-                ],
-                axis=1,
-            )
-        )
-        ar_edge_attr = self.ar_edge_embedding(
-            mx.concatenate(
-                [
-                    mx.broadcast_to(
-                        graph_sigma_emb, (ar_src.shape[0], self.sigma_embed_dim)
-                    ),
-                    self.rec_distance_expansion(ar_dist),
-                ],
-                axis=1,
-            )
+        lig_node_attr, lig_node_sigma_emb, intermediates = self._run_all_atom_backbone(
+            lig_x,
+            rec_x,
+            atom_x,
+            lig_edges,
+            rec_edges,
+            atom_edges,
+            lr_edges,
+            la_edges,
+            ar_edges,
+            graph_sigma_emb,
+            n_lig=n_lig,
+            n_rec=n_rec,
+            n_atom=n_atom,
+            capture_intermediates=capture_intermediates,
         )
 
-        # 3. Spherical harmonics (reversed al/rl/ra cross-edges reuse UN-NEGATED SH!)
-        lig_edge_sh = o3.spherical_harmonics(
-            self.sh_irreps, lig_vec, normalize=True, normalization="component"
-        )
-        rec_edge_sh = o3.spherical_harmonics(
-            self.sh_irreps, rec_vec, normalize=True, normalization="component"
-        )
-        atom_edge_sh = o3.spherical_harmonics(
-            self.sh_irreps, atom_vec, normalize=True, normalization="component"
-        )
-        lr_edge_sh = o3.spherical_harmonics(
-            self.sh_irreps, lr_vec, normalize=True, normalization="component"
-        )
-        la_edge_sh = o3.spherical_harmonics(
-            self.sh_irreps, la_vec, normalize=True, normalization="component"
-        )
-        ar_edge_sh = o3.spherical_harmonics(
-            self.sh_irreps, ar_vec, normalize=True, normalization="component"
-        )
-
-        # Sink-routed reversed cross-edge scatter targets
-        al_dst = mx.where(la_mask > 0.5, la_src, n_atom)
-        rl_dst = mx.where(lr_mask > 0.5, lr_src, n_rec)
-        ra_dst = mx.where(ar_mask > 0.5, ar_src, n_rec)
-
-        # 4. Heterogeneous 9-way message passing (last layer executes ligand convs only)
-        for l_idx in range(self.num_conv_layers):
-            base = 9 * l_idx
-
-            # LIGAND updates
-            lig_ea_ = mx.concatenate(
-                [
-                    lig_edge_attr,
-                    lig_node_attr[lig_dst_g, : self.ns],
-                    lig_node_attr[lig_src, : self.ns],
-                ],
-                axis=1,
-            )
-            lig_update = self.conv_layers[base + 0](
-                lig_node_attr,
-                lig_src,
-                lig_dst,
-                lig_ea_,
-                lig_edge_sh,
-                out_nodes=n_lig,
-                edge_mask=lig_mask,
-            )
-
-            lr_ea_ = mx.concatenate(
-                [
-                    lr_edge_attr,
-                    lig_node_attr[lr_dst_g, : self.ns],
-                    rec_node_attr[lr_src, : self.ns],
-                ],
-                axis=1,
-            )
-            lr_update = self.conv_layers[base + 1](
-                rec_node_attr,
-                lr_src,
-                lr_dst,
-                lr_ea_,
-                lr_edge_sh,
-                out_nodes=n_lig,
-                edge_mask=lr_mask,
-            )
-
-            la_ea_ = mx.concatenate(
-                [
-                    la_edge_attr,
-                    lig_node_attr[la_dst_g, : self.ns],
-                    atom_node_attr[la_src, : self.ns],
-                ],
-                axis=1,
-            )
-            la_update = self.conv_layers[base + 2](
-                atom_node_attr,
-                la_src,
-                la_dst,
-                la_ea_,
-                la_edge_sh,
-                out_nodes=n_lig,
-                edge_mask=la_mask,
-            )
-
-            if l_idx != self.num_conv_layers - 1:
-                # ATOM updates
-                atom_ea_ = mx.concatenate(
-                    [
-                        atom_edge_attr,
-                        atom_node_attr[atom_dst_g, : self.ns],
-                        atom_node_attr[atom_src, : self.ns],
-                    ],
-                    axis=1,
-                )
-                atom_update = self.conv_layers[base + 3](
-                    atom_node_attr,
-                    atom_src,
-                    atom_dst,
-                    atom_ea_,
-                    atom_edge_sh,
-                    out_nodes=n_atom,
-                    edge_mask=atom_mask,
-                )
-
-                al_ea_ = mx.concatenate(
-                    [
-                        la_edge_attr,
-                        atom_node_attr[la_src, : self.ns],
-                        lig_node_attr[la_dst_g, : self.ns],
-                    ],
-                    axis=1,
-                )
-                al_update = self.conv_layers[base + 4](
-                    lig_node_attr,
-                    la_dst_g,
-                    al_dst,
-                    al_ea_,
-                    la_edge_sh,  # UN-NEGATED SH matching all_atom_score_model.py:296
-                    out_nodes=n_atom,
-                    edge_mask=la_mask,
-                )
-
-                ar_ea_ = mx.concatenate(
-                    [
-                        ar_edge_attr,
-                        atom_node_attr[ar_dst_g, : self.ns],
-                        rec_node_attr[ar_src, : self.ns],
-                    ],
-                    axis=1,
-                )
-                ar_update = self.conv_layers[base + 5](
-                    rec_node_attr,
-                    ar_src,
-                    ar_dst,
-                    ar_ea_,
-                    ar_edge_sh,
-                    out_nodes=n_atom,
-                    edge_mask=ar_mask,
-                )
-
-                # RECEPTOR updates
-                rec_ea_ = mx.concatenate(
-                    [
-                        rec_edge_attr,
-                        rec_node_attr[rec_dst_g, : self.ns],
-                        rec_node_attr[rec_src, : self.ns],
-                    ],
-                    axis=1,
-                )
-                rec_update = self.conv_layers[base + 6](
-                    rec_node_attr,
-                    rec_src,
-                    rec_dst,
-                    rec_ea_,
-                    rec_edge_sh,
-                    out_nodes=n_rec,
-                    edge_mask=rec_mask,
-                )
-
-                rl_ea_ = mx.concatenate(
-                    [
-                        lr_edge_attr,
-                        rec_node_attr[lr_src, : self.ns],
-                        lig_node_attr[lr_dst_g, : self.ns],
-                    ],
-                    axis=1,
-                )
-                rl_update = self.conv_layers[base + 7](
-                    lig_node_attr,
-                    lr_dst_g,
-                    rl_dst,
-                    rl_ea_,
-                    lr_edge_sh,  # UN-NEGATED SH matching all_atom_score_model.py:308
-                    out_nodes=n_rec,
-                    edge_mask=lr_mask,
-                )
-
-                ra_ea_ = mx.concatenate(
-                    [
-                        ar_edge_attr,
-                        rec_node_attr[ar_src, : self.ns],
-                        atom_node_attr[ar_dst_g, : self.ns],
-                    ],
-                    axis=1,
-                )
-                ra_update = self.conv_layers[base + 8](
-                    atom_node_attr,
-                    ar_dst_g,
-                    ra_dst,
-                    ra_ea_,
-                    ar_edge_sh,  # UN-NEGATED SH matching all_atom_score_model.py:312
-                    out_nodes=n_rec,
-                    edge_mask=ar_mask,
-                )
-
-            lig_node_attr = (
-                _pad_right(lig_node_attr, lig_update.shape[-1])
-                + lig_update
-                + la_update
-                + lr_update
-            )
-            if l_idx != self.num_conv_layers - 1:
-                atom_node_attr = (
-                    _pad_right(atom_node_attr, atom_update.shape[-1])
-                    + atom_update
-                    + al_update
-                    + ar_update
-                )
-                rec_node_attr = (
-                    _pad_right(rec_node_attr, rec_update.shape[-1])
-                    + rec_update
-                    + ra_update
-                    + rl_update
-                )
-
-            if capture_intermediates:
-                if l_idx == 0:
-                    intermediates["lig_post_conv_0"] = lig_node_attr
-                if l_idx == self.num_conv_layers - 1:
-                    intermediates["lig_post_conv_last"] = lig_node_attr
-
-        # 5. Translation & rotation readout (center_conv -> 2x1o + 2x1e)
-        if num_graphs == 1:
-            center_pos = mx.mean(lig_pos, axis=0, keepdims=True)
-            center_vec = lig_pos - center_pos
-            center_dst = mx.zeros((n_lig,), dtype=mx.int32)
-        else:
-            assert lig_batch is not None
-            center_pos = scatter_mean(lig_pos, lig_batch, dim_size=num_graphs)
-            center_vec = lig_pos - center_pos[lig_batch]
-            center_dst = lig_batch
-
-        center_dist = mx.sqrt(mx.sum(center_vec * center_vec, axis=-1))
-        center_edge_attr = self.center_edge_embedding(
-            mx.concatenate(
-                [self.center_distance_expansion(center_dist), lig_node_sigma_emb],
-                axis=1,
-            )
-        )
-        if self.fixed_center_conv:
-            center_edge_attr = mx.concatenate(
-                [center_edge_attr, lig_node_attr[:, : self.ns]], axis=1
-            )
-        elif num_graphs == 1:
-            center_edge_attr = mx.concatenate(
-                [
-                    center_edge_attr,
-                    mx.broadcast_to(lig_node_attr[0:1, : self.ns], (n_lig, self.ns)),
-                ],
-                axis=1,
-            )
-        else:
-            assert lig_batch is not None
-            n_lig_per = n_lig // num_graphs
-            first_idx = mx.arange(num_graphs, dtype=mx.int32) * n_lig_per
-            center_edge_attr = mx.concatenate(
-                [center_edge_attr, lig_node_attr[first_idx, : self.ns][lig_batch]],
-                axis=1,
-            )
-
-        center_edge_sh = o3.spherical_harmonics(
-            self.sh_irreps, center_vec, normalize=True, normalization="component"
-        )
-        center_src = mx.arange(n_lig, dtype=mx.int32)
-        global_pred = self.final_conv(
+        tr_pred, rot_pred, tor_pred = self._run_score_readout(
             lig_node_attr,
-            center_src,
-            center_dst,
-            center_edge_attr,
-            center_edge_sh,
-            out_nodes=num_graphs,
+            lig_pos,
+            lig_node_sigma_emb,
+            graph_sigma_emb,
+            tr_sigma,
+            so3_score_norm,
+            torus_score_norm,
+            n_lig=n_lig,
+            num_graphs=num_graphs,
+            lig_batch=lig_batch,
+            has_torsion=has_torsion,
+            tor_bonds=tor_bonds,
+            tor_edges=tor_edges,
+            n_rot_bonds=n_rot_bonds,
+            intermediates=intermediates if capture_intermediates else None,
         )
-        if capture_intermediates:
-            intermediates["global_pred"] = global_pred
-
-        if self.odd_parity:
-            tr_pred = global_pred[:, :3]
-            rot_pred = global_pred[:, 3:6]
-        else:
-            tr_pred = global_pred[:, :3] + global_pred[:, 6:9]
-            rot_pred = global_pred[:, 3:6] + global_pred[:, 9:12]
-
-        graph_sigma_b = (
-            graph_sigma_emb
-            if num_graphs == 1
-            else mx.broadcast_to(graph_sigma_emb, (num_graphs, self.sigma_embed_dim))
-        )
-        tr_norm = mx.sqrt(mx.sum(tr_pred * tr_pred, axis=1, keepdims=True))
-        tr_pred = (
-            tr_pred
-            / tr_norm
-            * self.tr_final_layer(mx.concatenate([tr_norm, graph_sigma_b], axis=1))
-        )
-        rot_norm = mx.sqrt(mx.sum(rot_pred * rot_pred, axis=1, keepdims=True))
-        rot_pred = (
-            rot_pred
-            / rot_norm
-            * self.rot_final_layer(mx.concatenate([rot_norm, graph_sigma_b], axis=1))
-        )
-
-        if self.scale_by_sigma:
-            tr_pred = tr_pred / tr_sigma.reshape(1, 1)
-            rot_pred = rot_pred * so3_score_norm.reshape(1, 1)
-
-        # 6. Ligand torsion readout (rigid-ligand guard returns empty (0,) tensor)
-        if self.no_torsion or not has_torsion or n_rot_bonds == 0:
-            tor_pred = mx.zeros((0,), dtype=mx.float32)
-        else:
-            assert tor_bonds is not None
-            assert tor_src is not None
-            assert tor_dst is not None
-            assert tor_dst_g is not None
-            assert tor_vec is not None
-            assert tor_dist is not None
-            assert tor_mask is not None
-
-            tor_bond_vec = lig_pos[tor_bonds[1]] - lig_pos[tor_bonds[0]]
-            tor_bond_attr = lig_node_attr[tor_bonds[0]] + lig_node_attr[tor_bonds[1]]
-            tor_bonds_sh = o3.spherical_harmonics(
-                "2e", tor_bond_vec, normalize=True, normalization="component"
-            )
-            tor_edge_sh_raw = o3.spherical_harmonics(
-                self.sh_irreps, tor_vec, normalize=True, normalization="component"
-            )
-            tor_edge_sh = self.final_tp_tor(
-                tor_edge_sh_raw, tor_bonds_sh[tor_dst_g]
-            )
-            tor_edge_attr = self.final_edge_embedding(
-                self.lig_distance_expansion(tor_dist)
-            )
-            tor_edge_attr = mx.concatenate(
-                [
-                    tor_edge_attr,
-                    lig_node_attr[tor_src, : self.ns],
-                    tor_bond_attr[tor_dst_g, : self.ns],
-                ],
-                axis=1,
-            )
-            tor_pred = self.tor_bond_conv(
-                lig_node_attr,
-                tor_src,
-                tor_dst,
-                tor_edge_attr,
-                tor_edge_sh,
-                out_nodes=n_rot_bonds,
-                reduce="mean",
-                edge_mask=tor_mask,
-            )
-            tor_pred = self.tor_final_layer(tor_pred).squeeze(axis=1)
-            if self.scale_by_sigma:
-                tor_pred = tor_pred * mx.sqrt(torus_score_norm)
 
         if capture_intermediates:
             return tr_pred, rot_pred, tor_pred, intermediates
@@ -1722,68 +891,25 @@ class DiffDockAllAtomScoreModel(nn.Module):
         eff_so3 = float(inputs.so3_score_norm if ov_so3 is None else ov_so3)
         eff_tor = float(inputs.torus_score_norm if ov_tor is None else ov_tor)
 
-        if inputs.lig_edges.edge_attr is None:
-            raise ValueError("inputs.lig_edges.edge_attr must not be None")
         base_tensors: list[mx.array] = [
             inputs.lig_x,
             inputs.lig_pos,
             inputs.rec_x,
             inputs.atom_x,
-            inputs.lig_edges.edge_src,
-            inputs.lig_edges.edge_dst,
-            inputs.lig_edges.edge_dst_gather,
-            inputs.lig_edges.edge_vec,
-            inputs.lig_edges.edge_dist,
-            inputs.lig_edges.edge_mask,
-            inputs.lig_edges.edge_attr,
-            inputs.rec_edges.edge_src,
-            inputs.rec_edges.edge_dst,
-            inputs.rec_edges.edge_dst_gather,
-            inputs.rec_edges.edge_vec,
-            inputs.rec_edges.edge_dist,
-            inputs.rec_edges.edge_mask,
-            inputs.atom_edges.edge_src,
-            inputs.atom_edges.edge_dst,
-            inputs.atom_edges.edge_dst_gather,
-            inputs.atom_edges.edge_vec,
-            inputs.atom_edges.edge_dist,
-            inputs.atom_edges.edge_mask,
-            inputs.lr_edges.edge_src,
-            inputs.lr_edges.edge_dst,
-            inputs.lr_edges.edge_dst_gather,
-            inputs.lr_edges.edge_vec,
-            inputs.lr_edges.edge_dist,
-            inputs.lr_edges.edge_mask,
-            inputs.la_edges.edge_src,
-            inputs.la_edges.edge_dst,
-            inputs.la_edges.edge_dst_gather,
-            inputs.la_edges.edge_vec,
-            inputs.la_edges.edge_dist,
-            inputs.la_edges.edge_mask,
-            inputs.ar_edges.edge_src,
-            inputs.ar_edges.edge_dst,
-            inputs.ar_edges.edge_dst_gather,
-            inputs.ar_edges.edge_vec,
-            inputs.ar_edges.edge_dist,
-            inputs.ar_edges.edge_mask,
-            mx.array([inputs.t_tr], dtype=mx.float32),
-            mx.array(inputs.tr_sigma, dtype=mx.float32),
-            mx.array(eff_so3, dtype=mx.float32),
-            mx.array(eff_tor, dtype=mx.float32),
         ]
+        base_tensors.extend(_pack_all_atom_edges(inputs))
+        base_tensors.extend(
+            [
+                mx.array([inputs.t_tr], dtype=mx.float32),
+                mx.array(inputs.tr_sigma, dtype=mx.float32),
+                mx.array(eff_so3, dtype=mx.float32),
+                mx.array(eff_tor, dtype=mx.float32),
+            ]
+        )
         if has_torsion:
             assert inputs.tor_edges is not None
-            base_tensors.extend(
-                [
-                    inputs.tor_bonds,
-                    inputs.tor_edges.edge_src,
-                    inputs.tor_edges.edge_dst,
-                    inputs.tor_edges.edge_dst_gather,
-                    inputs.tor_edges.edge_vec,
-                    inputs.tor_edges.edge_dist,
-                    inputs.tor_edges.edge_mask,
-                ]
-            )
+            base_tensors.append(inputs.tor_bonds)
+            base_tensors.extend(_pack_edges(inputs.tor_edges))
         if num_graphs > 1:
             base_tensors.append(
                 validate_lig_batch(inputs.lig_batch, num_graphs=num_graphs, n_lig=n_lig)
@@ -1800,29 +926,39 @@ class DiffDockAllAtomScoreModel(nn.Module):
     def _dispatch_flat(
         self,
         flat_args: tuple[mx.array, ...],
+        meta: tuple[int, int, int, int, int, bool],
         *,
-        num_graphs: int,
-        n_lig: int,
-        n_rec: int,
-        n_atom: int,
-        n_rot_bonds: int,
-        has_torsion: bool,
         capture_intermediates: bool = False,
     ):
-        core = flat_args[:45]
-        cursor = 45
+        num_graphs, n_lig, n_rec, n_atom, n_rot_bonds, has_torsion = meta
+        lig_x, lig_pos, rec_x, atom_x = flat_args[0], flat_args[1], flat_args[2], flat_args[3]
+        edges, cursor = _unpack_all_atom_edges(flat_args, 4)
+        lig_edges, rec_edges, atom_edges, lr_edges, la_edges, ar_edges = edges
+        t_tr, tr_sigma, so3_score_norm, torus_score_norm = flat_args[cursor : cursor + 4]
+        cursor += 4
         if has_torsion:
-            tor_bonds, tor_src, tor_dst, tor_dst_g, tor_vec, tor_dist, tor_mask = (
-                flat_args[cursor : cursor + 7]
-            )
-            cursor += 7
+            tor_bonds: mx.array | None = flat_args[cursor]
+            tor_edges: _EdgeTensors | None
+            tor_edges, cursor = _unpack_edges(flat_args, cursor + 1)
         else:
-            tor_bonds = tor_src = tor_dst = tor_dst_g = tor_vec = tor_dist = tor_mask = (
-                None
-            )
+            tor_bonds = None
+            tor_edges = None
         lig_batch = flat_args[cursor] if num_graphs > 1 else None
         return self._forward_core(
-            *core,
+            lig_x,
+            lig_pos,
+            rec_x,
+            atom_x,
+            lig_edges,
+            rec_edges,
+            atom_edges,
+            lr_edges,
+            la_edges,
+            ar_edges,
+            t_tr,
+            tr_sigma,
+            so3_score_norm,
+            torus_score_norm,
             n_lig=n_lig,
             n_rec=n_rec,
             n_atom=n_atom,
@@ -1830,12 +966,7 @@ class DiffDockAllAtomScoreModel(nn.Module):
             lig_batch=lig_batch,
             has_torsion=has_torsion,
             tor_bonds=tor_bonds,
-            tor_src=tor_src,
-            tor_dst=tor_dst,
-            tor_dst_g=tor_dst_g,
-            tor_vec=tor_vec,
-            tor_dist=tor_dist,
-            tor_mask=tor_mask,
+            tor_edges=tor_edges,
             n_rot_bonds=n_rot_bonds,
             capture_intermediates=capture_intermediates,
         )
@@ -1860,16 +991,8 @@ class DiffDockAllAtomScoreModel(nn.Module):
         flat_args, meta = self._unpack_inputs(
             inputs, override_score_norm=override_score_norm
         )
-        num_graphs, n_lig, n_rec, n_atom, n_rot_bonds, has_torsion = meta
         return self._dispatch_flat(
-            flat_args,
-            num_graphs=num_graphs,
-            n_lig=n_lig,
-            n_rec=n_rec,
-            n_atom=n_atom,
-            n_rot_bonds=n_rot_bonds,
-            has_torsion=has_torsion,
-            capture_intermediates=return_intermediates,
+            flat_args, meta, capture_intermediates=return_intermediates
         )
 
     def compiled_forward(
@@ -1883,6 +1006,8 @@ class DiffDockAllAtomScoreModel(nn.Module):
 
         Maintains a bounded LRU ``OrderedDict(maxsize=16)`` compiled-function cache and
         returns unevaluated MLX arrays so callers perform a single ``mx.eval(...)`` per step.
+        Falls back to eager :meth:`__call__` when ``self.training`` is ``True`` so BatchNorm
+        running statistics and Dropout RNG state execute accurately.
 
         :param inputs: Bucket-padded :class:`AllAtomScoreModelInputs` for ``B >= 1`` poses.
         :param override_score_norm: Optional runtime override for ``so3_score_norm`` and/or
@@ -1890,37 +1015,12 @@ class DiffDockAllAtomScoreModel(nn.Module):
         :return: Tuple ``(tr_score, rot_score, tor_score)`` of shapes ``(B, 3)``, ``(B, 3)``,
             and ``(B * K,)`` (or ``(0,)`` when rigid).
         """
+        if self.training:
+            return self(inputs, override_score_norm=override_score_norm)
         flat_args, meta = self._unpack_inputs(
             inputs, override_score_norm=override_score_norm
         )
-        num_graphs, n_lig, n_rec, n_atom, n_rot_bonds, has_torsion = meta
-        cache_key: tuple[Any, ...] = (
-            (n_lig, n_rec, n_atom, n_rot_bonds, has_torsion)
-            if num_graphs == 1
-            else (num_graphs, n_lig, n_rec, n_atom, n_rot_bonds, has_torsion)
-        )
-        compiled_fn = self._compiled_cache.get(cache_key)
-        if compiled_fn is not None:
-            self._compiled_cache.move_to_end(cache_key)
-        else:
-
-            def _fn(*args: mx.array):
-                return self._dispatch_flat(
-                    args,
-                    num_graphs=num_graphs,
-                    n_lig=n_lig,
-                    n_rec=n_rec,
-                    n_atom=n_atom,
-                    n_rot_bonds=n_rot_bonds,
-                    has_torsion=has_torsion,
-                    capture_intermediates=False,
-                )
-
-            compiled_fn = mx.compile(_fn, inputs=self.state)
-            self._compiled_cache[cache_key] = compiled_fn
-            if len(self._compiled_cache) > _COMPILED_CACHE_MAXSIZE:
-                self._compiled_cache.popitem(last=False)
-        return compiled_fn(*flat_args)
+        return self._run_compiled_forward(flat_args, meta)
 
 
 __all__ = [

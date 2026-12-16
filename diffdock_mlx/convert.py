@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib
 import json
 import os
 import re
@@ -58,12 +59,20 @@ _RIGID_SIDECHAIN_PREFIXES = (
     "final_tp_sc_tor.",
 )
 
-_NON_PARAM_BUFFER_SUFFIXES = (
-    ".running_mean",
-    ".running_var",
+_E3NN_COMPILED_TP_SUBSTR = ".tp._compiled_main_left_right."
+_STRIPPED_TP_PREFIXES = ("final_tp_tor.", "final_tp_sc_tor.")
+_TP_WEIGHT_SUFFIX = ".tp.weight"
+
+_STRIPPED_COMMON_BUFFER_SUFFIXES = (
     ".num_batches_tracked",
     ".tp.output_mask",
     "distance_expansion.offset",
+)
+_STRIPPED_PT_BUFFER_SUFFIXES = (*_STRIPPED_COMMON_BUFFER_SUFFIXES, _TP_WEIGHT_SUFFIX)
+_NON_PARAM_BUFFER_SUFFIXES = (
+    ".running_mean",
+    ".running_var",
+    *_STRIPPED_COMMON_BUFFER_SUFFIXES,
 )
 
 _MULTI_FC_RE = re.compile(r"^(.+\.fc\.\d+)\.(\d+\..+)$")
@@ -81,6 +90,11 @@ def _require_torch() -> Any:
     return torch
 
 
+def _is_e3nn_internal_tp_key(key: str) -> bool:
+    """Return ``True`` for non-parameter ``e3nn`` compiled tensor-product buffer keys."""
+    return _E3NN_COMPILED_TP_SUBSTR in key or key.startswith(_STRIPPED_TP_PREFIXES)
+
+
 def is_stripped_pt_buffer(key: str) -> bool:
     """
     Return ``True`` for PyTorch/``e3nn`` buffers omitted from MLX safetensors weights.
@@ -88,18 +102,7 @@ def is_stripped_pt_buffer(key: str) -> bool:
     :param key: Raw parameter or buffer key from a PyTorch ``state_dict``.
     :return: ``True`` if ``key`` is a non-learned buffer that should be stripped.
     """
-    return (
-        key.endswith(
-            (
-                ".num_batches_tracked",
-                ".tp.weight",
-                ".tp.output_mask",
-                "distance_expansion.offset",
-            )
-        )
-        or ".tp._compiled_main_left_right." in key
-        or key.startswith(("final_tp_tor.", "final_tp_sc_tor."))
-    )
+    return key.endswith(_STRIPPED_PT_BUFFER_SUFFIXES) or _is_e3nn_internal_tp_key(key)
 
 
 def is_unused_sidechain_key(key: str) -> bool:
@@ -146,13 +149,9 @@ def pt_key_to_mlx_key(pt_key: str) -> str | None:
 
 def _is_trainable_ema_key(key: str, tensor: Any) -> bool:
     """Match upstream ``[p for p in model.parameters() if p.requires_grad]``."""
-    if key.endswith(_NON_PARAM_BUFFER_SUFFIXES):
+    if key.endswith(_NON_PARAM_BUFFER_SUFFIXES) or _is_e3nn_internal_tp_key(key):
         return False
-    if ".tp._compiled_main_left_right." in key or key.startswith(
-        ("final_tp_tor.", "final_tp_sc_tor.")
-    ):
-        return False
-    return not (key.endswith(".tp.weight") and int(tensor.numel()) == 0)
+    return not (key.endswith(_TP_WEIGHT_SUFFIX) and int(tensor.numel()) == 0)
 
 
 def _overlay_ema_list(base_state: Mapping[str, Any], shadow_params: list[Any]) -> dict[str, Any]:
@@ -251,8 +250,6 @@ def remap_state_dict(
     """
     out: dict[str, np.ndarray] = {}
     for pt_key, tensor in pt_state.items():
-        if pt_key.endswith(".num_batches_tracked"):
-            continue
         if strip_sidechain and is_unused_sidechain_key(pt_key):
             continue
         mlx_key = pt_key_to_mlx_key(pt_key)
@@ -273,19 +270,45 @@ def _is_all_atoms_config(params: Mapping[str, Any]) -> bool:
     return bool(params.get("all_atom", False))
 
 
+def _model_class_spec(role: str, params: Mapping[str, Any]) -> tuple[str, str]:
+    """
+    Return ``(module_name, class_name)`` for the target MLX model without importing it.
+
+    :param role: Resolved checkpoint role (``"score"`` or ``"confidence"``).
+    :param params: Parsed ``model_parameters.yml`` mapping or :class:`ModelConfig`.
+    :return: Pair ``(module_path, class_name)``.
+    :raises ValueError: If ``role`` is neither ``"score"`` nor ``"confidence"``.
+    """
+    if role == "score":
+        if _is_all_atoms_config(params):
+            return "diffdock_mlx.nn.pocket_score_model", "DiffDockAllAtomScoreModel"
+        return "diffdock_mlx.nn.score_model", "DiffDockScoreModel"
+    if role == "confidence":
+        return "diffdock_mlx.nn.confidence_model", "DiffDockConfidenceModel"
+    raise ValueError(f"Unsupported model role {role!r}; expected 'score' or 'confidence'.")
+
+
+def _resolve_model_class(role: str, params: Mapping[str, Any]) -> type[Any]:
+    """
+    Lazily import and return the MLX model class for ``(role, params)``.
+
+    Deferred so ``verify_mlx=False`` conversions never import ``mlx.core`` or MLX models.
+
+    :param role: Resolved checkpoint role (``"score"`` or ``"confidence"``).
+    :param params: Parsed ``model_parameters.yml`` mapping or :class:`ModelConfig`.
+    :return: Corresponding MLX model class.
+    :raises ValueError: If ``role`` is neither ``"score"`` nor ``"confidence"``.
+    """
+    module_name, class_name = _model_class_spec(role, params)
+    return getattr(importlib.import_module(module_name), class_name)
+
+
 def _sanitize_yaml_key(key: Any) -> Any:
     """Convert a YAML mapping key into a ``yaml.safe_dump``-compatible scalar."""
-    if key is None or isinstance(key, bool):
-        return key
-    if isinstance(key, Enum):
-        return _sanitize_yaml_key(key.value)
-    if isinstance(key, np.generic):
-        return _sanitize_yaml_key(key.item())
-    if isinstance(key, (str, int, float)):
-        return key
-    if isinstance(key, os.PathLike):
-        return str(os.fspath(key))
-    return str(key)
+    sanitized = sanitize_yaml_data(key)
+    if sanitized is None or isinstance(sanitized, (bool, int, float, str)):
+        return sanitized
+    return str(sanitized)
 
 
 def sanitize_yaml_data(value: Any) -> Any:
@@ -323,16 +346,23 @@ def sanitize_yaml_data(value: Any) -> Any:
     return str(value)
 
 
-def _write_sanitized_model_config(raw_params: Mapping[str, Any], out_path: Path) -> ModelConfig:
+def _write_sanitized_model_config(
+    raw_params: Mapping[str, Any],
+    out_path: Path,
+    *,
+    already_sanitized: bool = False,
+) -> ModelConfig:
     """
     Serialize ``raw_params`` via ``yaml.safe_dump`` and verify safe YAML round-trip loading.
 
     :param raw_params: Mapping of model hyperparameters to serialize.
     :param out_path: Destination ``model_parameters.yml`` file path.
+    :param already_sanitized: Set ``True`` when ``raw_params`` was already processed by
+        :func:`sanitize_yaml_data` to skip redundant recursive sanitization.
     :return: Round-trip verified :class:`ModelConfig` loaded with ``allow_unsafe_yaml=False``.
     """
-    sanitized = sanitize_yaml_data(dict(raw_params))
-    dumped = yaml.safe_dump(sanitized, sort_keys=True)
+    payload = dict(raw_params) if already_sanitized else sanitize_yaml_data(dict(raw_params))
+    dumped = yaml.safe_dump(payload, sort_keys=True)
     out_path.write_text(dumped, encoding="utf-8")
     return load_model_config(out_path, allow_unsafe_yaml=False)
 
@@ -483,15 +513,8 @@ def convert_single_checkpoint(
     resolved_role = detect_model_role(params, role=role, pt_state=pt_state)
     _validate_supported_config(params, resolved_role)
 
-    is_all_atoms = _is_all_atoms_config(params)
-    if resolved_role == "score":
-        model_class_name = (
-            "DiffDockAllAtomScoreModel" if is_all_atoms else "DiffDockScoreModel"
-        )
-    else:
-        model_class_name = "DiffDockConfidenceModel"
-
-    strip_sidechain = resolved_role == "score" and is_all_atoms
+    _, model_class_name = _model_class_spec(resolved_role, params)
+    strip_sidechain = resolved_role == "score" and _is_all_atoms_config(params)
     mlx_arrays = remap_state_dict(pt_state, strip_sidechain=strip_sidechain)
 
     stage_parent = dst_dir if dst_dir.is_dir() else dst_dir.resolve().parent
@@ -503,26 +526,14 @@ def convert_single_checkpoint(
         save_file(mlx_arrays, str(staged_st))
 
         staged_cfg = stage_dir / "model_parameters.yml"
-        verified_params = _write_sanitized_model_config(sanitized_raw, staged_cfg)
+        verified_params = _write_sanitized_model_config(
+            sanitized_raw, staged_cfg, already_sanitized=True
+        )
 
         if verify_mlx:
             import mlx.core as mx
 
-            mlx_model_cls: type[Any]
-            if resolved_role == "score":
-                if is_all_atoms:
-                    from diffdock_mlx.nn.pocket_score_model import DiffDockAllAtomScoreModel
-
-                    mlx_model_cls = DiffDockAllAtomScoreModel
-                else:
-                    from diffdock_mlx.nn.score_model import DiffDockScoreModel
-
-                    mlx_model_cls = DiffDockScoreModel
-            else:
-                from diffdock_mlx.nn.confidence_model import DiffDockConfidenceModel
-
-                mlx_model_cls = DiffDockConfidenceModel
-
+            mlx_model_cls = _resolve_model_class(resolved_role, verified_params)
             model = mlx_model_cls.from_config(verified_params)
             loaded = mx.load(str(staged_st))
             if not isinstance(loaded, dict):
