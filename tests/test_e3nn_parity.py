@@ -13,12 +13,20 @@ import mlx.core as mx
 import numpy as np
 import pytest
 from e3nn_mlx import o3
+from mlx import nn
 from mlx.utils import tree_flatten
 
+from diffdock_mlx.config import resolve_lm_config as config_resolve_lm_config
 from diffdock_mlx.nn.equivariant import (
     EquivariantBatchNorm,
+    GaussianSmearing,
+    OldTensorProductConvLayer,
+    TensorProductConvLayer,
+    get_timestep_embedding,
+    resolve_lm_config,
     scatter_mean,
     scatter_sum,
+    sinusoidal_embedding,
 )
 
 
@@ -148,7 +156,7 @@ def test_equivariant_batchnorm_keys_eval_and_o3_equivariance():
         ("48x0o + 48x0e", 48, 96),
         ("2x1o + 2x1e", 0, 4),
     ]:
-        bn = EquivariantBatchNorm(irreps_str, eps=1e-5, normalization="component")
+        bn = EquivariantBatchNorm(irreps_str, eps=1e-5)
         expected_shapes = {
             "weight": (expected_feat,),
             "bias": (expected_scalar,),
@@ -399,3 +407,522 @@ def test_mx_compile_compatibility_pipeline(bucket_size: int):
         assert not np.any(np.isnan(arr_b)), f"NaN in compiled {name}"
         diff = float(np.max(np.abs(arr_a - arr_b)))
         assert diff < 1e-5, f"{name} compile mismatch at E={bucket_size}: {diff:.3e}"
+
+
+def _set_distinctive_bn_state(
+    bn: EquivariantBatchNorm,
+    *,
+    weight_val: float = 1.5,
+    bias_val: float = 3.75,
+    mean_val: float = -1.25,
+    var_val: float = 2.5,
+) -> None:
+    """Populate deterministic non-trivial BN parameters and running stats via strict load."""
+    bn.load_weights(
+        [
+            ("weight", mx.full(bn.weight.shape, weight_val, dtype=mx.float32)),
+            ("bias", mx.full(bn.bias.shape, bias_val, dtype=mx.float32)),
+            ("running_mean", mx.full(bn.running_mean.shape, mean_val, dtype=mx.float32)),
+            ("running_var", mx.full(bn.running_var.shape, var_val, dtype=mx.float32)),
+        ],
+        strict=True,
+    )
+
+
+def test_old_tp_conv_residual_before_bn_and_empty_edges():
+    """Verify OldTensorProductConvLayer applies residual before BN and preserves it on empty edges."""
+    sh_irreps = o3.Irreps.spherical_harmonics(lmax=1)
+    in_irreps = "4x0e"
+    out_irreps = "4x0e + 2x1o"
+    n_nodes, n_edge_feat, bucket = 5, 6, 16
+
+    rng = np.random.default_rng(42)
+    sender = mx.array(rng.normal(size=(n_nodes, 4)).astype(np.float32))
+    receiver = mx.array(rng.normal(size=(n_nodes, 4)).astype(np.float32))
+    expected_res_sender = np.pad(np.asarray(sender), [(0, 0), (0, 6)])
+    expected_res_receiver = np.pad(np.asarray(receiver), [(0, 0), (0, 6)])
+
+    empty_i = mx.zeros((0,), dtype=mx.int32)
+    empty_ea = mx.zeros((0, n_edge_feat), dtype=mx.float32)
+    empty_sh = mx.zeros((0, 4), dtype=mx.float32)
+
+    pad_src = mx.zeros((bucket,), dtype=mx.int32)
+    pad_dst = mx.full((bucket,), n_nodes, dtype=mx.int32)
+    pad_ea = mx.ones((bucket, n_edge_feat), dtype=mx.float32)
+    pad_sh = o3.spherical_harmonics(
+        sh_irreps,
+        mx.tile(mx.array([[1.0, 0.0, 0.0]], dtype=mx.float32), (bucket, 1)),
+        normalize=True,
+        normalization="component",
+    )
+    zero_mask = mx.zeros((bucket,), dtype=mx.float32)
+
+    # 1. residual=True, batch_norm=True, skip_bn_if_empty=True:
+    # empty edges & all-zero edge_mask (eager + compiled) skip BN but preserve residual.
+    layer_bn = OldTensorProductConvLayer(
+        in_irreps,
+        sh_irreps,
+        out_irreps,
+        n_edge_feat,
+        residual=True,
+        batch_norm=True,
+        faster=True,
+        skip_bn_if_empty=True,
+    )
+    assert layer_bn.batch_norm is not None
+    _set_distinctive_bn_state(layer_bn.batch_norm)
+    layer_bn.eval()
+
+    out_empty = layer_bn(sender, empty_i, empty_i, empty_ea, empty_sh)
+    out_masked = layer_bn(
+        sender, pad_src, pad_dst, pad_ea, pad_sh, edge_mask=zero_mask
+    )
+    compiled_fn = mx.compile(
+        lambda s, es, ed, ea, sh, m: layer_bn(s, es, ed, ea, sh, edge_mask=m)
+    )
+    out_compiled = compiled_fn(sender, pad_src, pad_dst, pad_ea, pad_sh, zero_mask)
+    out_recv = layer_bn(
+        sender,
+        pad_src,
+        pad_dst,
+        pad_ea,
+        pad_sh,
+        edge_mask=zero_mask,
+        receiver_attr=receiver,
+    )
+    mx.eval(out_empty, out_masked, out_compiled, out_recv)
+
+    np.testing.assert_allclose(np.asarray(out_empty), expected_res_sender, atol=1e-6)
+    np.testing.assert_allclose(np.asarray(out_masked), expected_res_sender, atol=1e-6)
+    np.testing.assert_allclose(np.asarray(out_compiled), expected_res_sender, atol=1e-6)
+    np.testing.assert_allclose(np.asarray(out_recv), expected_res_receiver, atol=1e-6)
+
+    # 2. residual=True, batch_norm=False, skip_bn_if_empty=True:
+    # residual must NOT be zeroed out when batch_norm is None.
+    layer_no_bn = OldTensorProductConvLayer(
+        in_irreps,
+        sh_irreps,
+        out_irreps,
+        n_edge_feat,
+        residual=True,
+        batch_norm=False,
+        faster=True,
+        skip_bn_if_empty=True,
+    )
+    layer_no_bn.eval()
+    out_nb_empty = layer_no_bn(sender, empty_i, empty_i, empty_ea, empty_sh)
+    out_nb_masked = layer_no_bn(
+        sender, pad_src, pad_dst, pad_ea, pad_sh, edge_mask=zero_mask
+    )
+    mx.eval(out_nb_empty, out_nb_masked)
+    np.testing.assert_allclose(np.asarray(out_nb_empty), expected_res_sender, atol=1e-6)
+    np.testing.assert_allclose(np.asarray(out_nb_masked), expected_res_sender, atol=1e-6)
+
+    # 3. residual=True, batch_norm=True, skip_bn_if_empty=False:
+    # residual is added BEFORE batch_norm -> BN(padded_residual) on both empty paths.
+    layer_no_skip = OldTensorProductConvLayer(
+        in_irreps,
+        sh_irreps,
+        out_irreps,
+        n_edge_feat,
+        residual=True,
+        batch_norm=True,
+        faster=True,
+        skip_bn_if_empty=False,
+    )
+    assert layer_no_skip.batch_norm is not None
+    _set_distinctive_bn_state(layer_no_skip.batch_norm)
+    layer_no_skip.eval()
+
+    expected_bn_of_res = layer_no_skip.batch_norm(mx.array(expected_res_sender))
+    out_ns_empty = layer_no_skip(sender, empty_i, empty_i, empty_ea, empty_sh)
+    out_ns_masked = layer_no_skip(
+        sender, pad_src, pad_dst, pad_ea, pad_sh, edge_mask=zero_mask
+    )
+    mx.eval(expected_bn_of_res, out_ns_empty, out_ns_masked)
+    np.testing.assert_allclose(
+        np.asarray(out_ns_empty), np.asarray(expected_bn_of_res), atol=1e-6
+    )
+    np.testing.assert_allclose(
+        np.asarray(out_ns_masked), np.asarray(expected_bn_of_res), atol=1e-6
+    )
+
+    # 4. Non-empty edges: verify OldTensorProductConvLayer is residual-BEFORE-BN
+    # while TensorProductConvLayer with identical weights is residual-AFTER-BN.
+    real_src = mx.array([0, 1, 2, 3], dtype=mx.int32)
+    real_dst = mx.array([1, 2, 3, 4], dtype=mx.int32)
+    real_ea = mx.array(rng.normal(size=(4, n_edge_feat)).astype(np.float32))
+    real_sh = o3.spherical_harmonics(
+        sh_irreps,
+        mx.array(rng.normal(size=(4, 3)).astype(np.float32)),
+        normalize=True,
+        normalization="component",
+    )
+    new_layer = TensorProductConvLayer(
+        in_irreps,
+        sh_irreps,
+        out_irreps,
+        n_edge_feat,
+        residual=True,
+        batch_norm=True,
+        faster=True,
+        skip_bn_if_empty=True,
+    )
+    new_layer.load_weights(tree_flatten(layer_bn.parameters()), strict=True)
+    new_layer.eval()
+
+    # Manually compute raw message aggregation (without residual or BN)
+    agg = scatter_mean(
+        layer_bn.tp(sender[real_src], real_sh, layer_bn.fc(real_ea)),
+        real_dst,
+        dim_size=n_nodes,
+    )
+    expected_old = layer_bn.batch_norm(agg + mx.array(expected_res_sender))
+    expected_new = new_layer.batch_norm(agg) + mx.array(expected_res_sender)
+    actual_old = layer_bn(sender, real_src, real_dst, real_ea, real_sh)
+    actual_new = new_layer(sender, real_src, real_dst, real_ea, real_sh)
+    mx.eval(expected_old, expected_new, actual_old, actual_new)
+    np.testing.assert_allclose(np.asarray(actual_old), np.asarray(expected_old), atol=1e-5)
+    np.testing.assert_allclose(np.asarray(actual_new), np.asarray(expected_new), atol=1e-5)
+    assert float(np.max(np.abs(np.asarray(actual_old) - np.asarray(actual_new)))) > 0.1
+
+    # 5. residual=False runtime parity: empty edges return exact 0.0 with skip_bn_if_empty=True.
+    layer_no_res = OldTensorProductConvLayer(
+        in_irreps,
+        sh_irreps,
+        out_irreps,
+        n_edge_feat,
+        residual=False,
+        batch_norm=True,
+        faster=True,
+        skip_bn_if_empty=True,
+    )
+    assert layer_no_res.batch_norm is not None
+    _set_distinctive_bn_state(layer_no_res.batch_norm)
+    layer_no_res.eval()
+    z_empty = layer_no_res(sender, empty_i, empty_i, empty_ea, empty_sh)
+    z_masked = layer_no_res(
+        sender, pad_src, pad_dst, pad_ea, pad_sh, edge_mask=zero_mask
+    )
+    mx.eval(z_empty, z_masked)
+    np.testing.assert_array_equal(np.asarray(z_empty), 0.0)
+    np.testing.assert_array_equal(np.asarray(z_masked), 0.0)
+
+
+@pytest.mark.parametrize("irreps_str", ["4x0e + 2x1o + 2x0o", "2x1o + 2x1e"])
+def test_equivariant_batchnorm_train_empty_input_no_nan(irreps_str: str):
+    """Training-mode EquivariantBatchNorm on N == 0 inputs returns empty without poisoning stats."""
+    bn = EquivariantBatchNorm(irreps_str, momentum=0.25)
+    _set_distinctive_bn_state(bn, mean_val=0.75, var_val=1.75)
+    prev_mean = np.asarray(bn.running_mean).copy()
+    prev_var = np.asarray(bn.running_var).copy()
+
+    dim = o3.Irreps(irreps_str).dim
+    bn.train()
+
+    # 2D empty batch (0, dim)
+    x_empty_2d = mx.zeros((0, dim), dtype=mx.float32)
+    y_2d = bn(x_empty_2d)
+    mx.eval(y_2d, bn.running_mean, bn.running_var)
+    assert y_2d.shape == (0, dim)
+    assert not np.any(np.isnan(np.asarray(bn.running_mean)))
+    assert not np.any(np.isnan(np.asarray(bn.running_var)))
+    np.testing.assert_array_equal(np.asarray(bn.running_mean), prev_mean)
+    np.testing.assert_array_equal(np.asarray(bn.running_var), prev_var)
+
+    # 3D zero spatial dimension (3, 0, dim)
+    x_empty_3d = mx.zeros((3, 0, dim), dtype=mx.float32)
+    y_3d = bn(x_empty_3d)
+    mx.eval(y_3d, bn.running_mean, bn.running_var)
+    assert y_3d.shape == (3, 0, dim)
+    np.testing.assert_array_equal(np.asarray(bn.running_mean), prev_mean)
+    np.testing.assert_array_equal(np.asarray(bn.running_var), prev_var)
+
+    # Eval mode on (0, dim) also succeeds cleanly
+    bn.eval()
+    y_eval = bn(x_empty_2d)
+    mx.eval(y_eval)
+    assert y_eval.shape == (0, dim)
+
+    # Non-empty train step still updates stats as expected
+    bn.train()
+    rng = np.random.default_rng(19)
+    x_valid = mx.array(rng.normal(loc=3.0, scale=2.0, size=(12, dim)).astype(np.float32))
+    y_valid = bn(x_valid)
+    mx.eval(y_valid, bn.running_mean, bn.running_var)
+    assert y_valid.shape == (12, dim)
+    assert not np.any(np.isnan(np.asarray(y_valid)))
+    assert not np.allclose(np.asarray(bn.running_var), prev_var)
+
+
+@pytest.mark.parametrize("out_irreps", ["4x0e + 2x1o", "2x1o + 2x1e"])
+def test_conv_train_mode_empty_edges_preserve_bn_stats(out_irreps: str):
+    """Train-mode conv layers with skip_bn_if_empty=True must not corrupt BN running stats."""
+    sh_irreps = o3.Irreps.spherical_harmonics(lmax=1)
+    in_irreps = "4x0e"
+    n_nodes, n_edge_feat, bucket = 6, 6, 12
+    rng = np.random.default_rng(77)
+
+    sender = mx.array(rng.normal(size=(n_nodes, 4)).astype(np.float32))
+    empty_i = mx.zeros((0,), dtype=mx.int32)
+    empty_ea = mx.zeros((0, n_edge_feat), dtype=mx.float32)
+    empty_sh = mx.zeros((0, 4), dtype=mx.float32)
+
+    pad_src = mx.zeros((bucket,), dtype=mx.int32)
+    pad_dst = mx.full((bucket,), n_nodes, dtype=mx.int32)
+    pad_ea = mx.array(rng.normal(size=(bucket, n_edge_feat)).astype(np.float32))
+    pad_sh = o3.spherical_harmonics(
+        sh_irreps,
+        mx.tile(mx.array([[1.0, 0.0, 0.0]], dtype=mx.float32), (bucket, 1)),
+        normalize=True,
+        normalization="component",
+    )
+    zero_mask = mx.zeros((bucket,), dtype=mx.float32)
+
+    real_src = mx.array([0, 1, 2, 3, 4, 5] + [0] * (bucket - 6), dtype=mx.int32)
+    real_dst = mx.array([1, 2, 3, 4, 5, 0] + [n_nodes] * (bucket - 6), dtype=mx.int32)
+    real_mask = mx.array([1.0] * 6 + [0.0] * (bucket - 6), dtype=mx.float32)
+
+    # 1. TensorProductConvLayer single-group (forward_single / __call__)
+    tp_single = TensorProductConvLayer(
+        in_irreps,
+        sh_irreps,
+        out_irreps,
+        n_edge_feat,
+        residual=True,
+        batch_norm=True,
+        faster=True,
+        skip_bn_if_empty=True,
+    )
+    assert tp_single.batch_norm is not None
+    _set_distinctive_bn_state(tp_single.batch_norm, mean_val=2.5, var_val=3.5)
+    prev_mean = np.asarray(tp_single.batch_norm.running_mean).copy()
+    prev_var = np.asarray(tp_single.batch_norm.running_var).copy()
+    tp_single.train()
+
+    # Empty E==0 and all-masked bucket must preserve running stats
+    out_e = tp_single(sender, empty_i, empty_i, empty_ea, empty_sh)
+    out_m = tp_single(sender, pad_src, pad_dst, pad_ea, pad_sh, edge_mask=zero_mask)
+    mx.eval(out_e, out_m, tp_single.batch_norm.running_mean, tp_single.batch_norm.running_var)
+    np.testing.assert_array_equal(np.asarray(tp_single.batch_norm.running_mean), prev_mean)
+    np.testing.assert_array_equal(np.asarray(tp_single.batch_norm.running_var), prev_var)
+    trainable_keys = {k for k, _ in tree_flatten(tp_single.trainable_parameters())}
+    assert "batch_norm.running_mean" not in trainable_keys
+    assert "batch_norm.running_var" not in trainable_keys
+
+    # Autograd value_and_grad on all-masked empty edges stays finite and preserves stats
+    def _loss_single(model: TensorProductConvLayer, s: mx.array) -> mx.array:
+        return mx.sum(model(s, pad_src, pad_dst, pad_ea, pad_sh, edge_mask=zero_mask) ** 2)
+
+    loss_val, grads = nn.value_and_grad(tp_single, _loss_single)(tp_single, sender)
+    mx.eval(loss_val, grads, tp_single.batch_norm.running_mean, tp_single.batch_norm.running_var)
+    assert math.isfinite(float(loss_val.item()))
+    for k, g in tree_flatten(grads):
+        assert not np.any(np.isnan(np.asarray(g))), f"NaN gradient in {k}"
+    np.testing.assert_array_equal(np.asarray(tp_single.batch_norm.running_mean), prev_mean)
+    np.testing.assert_array_equal(np.asarray(tp_single.batch_norm.running_var), prev_var)
+
+    # Compiled train-mode call with inputs/outputs=state preserves stats on zero_mask
+    compiled_train = mx.compile(
+        lambda s, es, ed, ea, sh, m: tp_single(s, es, ed, ea, sh, edge_mask=m),
+        inputs=tp_single.state,
+        outputs=tp_single.state,
+    )
+    out_c = compiled_train(sender, pad_src, pad_dst, pad_ea, pad_sh, zero_mask)
+    mx.eval(out_c, tp_single.state)
+    np.testing.assert_array_equal(np.asarray(tp_single.batch_norm.running_mean), prev_mean)
+    np.testing.assert_array_equal(np.asarray(tp_single.batch_norm.running_var), prev_var)
+
+    # Real masked edges DO update stats in train mode
+    out_real = tp_single(sender, real_src, real_dst, pad_ea, pad_sh, edge_mask=real_mask)
+    mx.eval(out_real, tp_single.batch_norm.running_mean, tp_single.batch_norm.running_var)
+    assert not np.allclose(np.asarray(tp_single.batch_norm.running_var), prev_var)
+
+    # 2. TensorProductConvLayer multi-group (forward_multigroup)
+    tp_mg = TensorProductConvLayer(
+        in_irreps,
+        sh_irreps,
+        out_irreps,
+        n_edge_feat,
+        residual=False,
+        batch_norm=True,
+        edge_groups=2,
+        faster=True,
+        skip_bn_if_empty=True,
+    )
+    assert tp_mg.batch_norm is not None
+    _set_distinctive_bn_state(tp_mg.batch_norm, mean_val=2.5, var_val=3.5)
+    mg_prev_mean = np.asarray(tp_mg.batch_norm.running_mean).copy()
+    mg_prev_var = np.asarray(tp_mg.batch_norm.running_var).copy()
+    tp_mg.train()
+
+    mg_out_empty = tp_mg.forward_multigroup(
+        sender,
+        [
+            (empty_i, empty_i, empty_ea, empty_sh, None),
+            (pad_src, pad_dst, pad_ea, pad_sh, zero_mask),
+        ],
+    )
+    mx.eval(mg_out_empty, tp_mg.batch_norm.running_mean, tp_mg.batch_norm.running_var)
+    np.testing.assert_array_equal(np.asarray(mg_out_empty), 0.0)
+    np.testing.assert_array_equal(np.asarray(tp_mg.batch_norm.running_mean), mg_prev_mean)
+    np.testing.assert_array_equal(np.asarray(tp_mg.batch_norm.running_var), mg_prev_var)
+
+    mg_out_real = tp_mg.forward_multigroup(
+        sender,
+        [
+            (real_src, real_dst, pad_ea, pad_sh, real_mask),
+            (pad_src, pad_dst, pad_ea, pad_sh, zero_mask),
+        ],
+    )
+    mx.eval(mg_out_real, tp_mg.batch_norm.running_mean, tp_mg.batch_norm.running_var)
+    assert not np.allclose(np.asarray(tp_mg.batch_norm.running_var), mg_prev_var)
+
+    # 3. OldTensorProductConvLayer (both residual=True and residual=False)
+    for use_res in (False, True):
+        old_conv = OldTensorProductConvLayer(
+            in_irreps,
+            sh_irreps,
+            out_irreps,
+            n_edge_feat,
+            residual=use_res,
+            batch_norm=True,
+            faster=True,
+            skip_bn_if_empty=True,
+        )
+        assert old_conv.batch_norm is not None
+        _set_distinctive_bn_state(old_conv.batch_norm, mean_val=2.5, var_val=3.5)
+        old_prev_mean = np.asarray(old_conv.batch_norm.running_mean).copy()
+        old_prev_var = np.asarray(old_conv.batch_norm.running_var).copy()
+        old_conv.train()
+
+        o_empty = old_conv(sender, empty_i, empty_i, empty_ea, empty_sh)
+        o_masked = old_conv(sender, pad_src, pad_dst, pad_ea, pad_sh, edge_mask=zero_mask)
+        mx.eval(o_empty, o_masked, old_conv.batch_norm.running_mean, old_conv.batch_norm.running_var)
+        np.testing.assert_array_equal(np.asarray(old_conv.batch_norm.running_mean), old_prev_mean)
+        np.testing.assert_array_equal(np.asarray(old_conv.batch_norm.running_var), old_prev_var)
+
+        # Autograd on OldTensorProductConvLayer with all-masked empty edges
+        def _loss_old(model: OldTensorProductConvLayer, s: mx.array) -> mx.array:
+            return mx.sum(model(s, pad_src, pad_dst, pad_ea, pad_sh, edge_mask=zero_mask) ** 2)
+
+        old_loss, old_grads = nn.value_and_grad(old_conv, _loss_old)(old_conv, sender)
+        mx.eval(old_loss, old_grads, old_conv.batch_norm.running_mean, old_conv.batch_norm.running_var)
+        assert math.isfinite(float(old_loss.item()))
+        for k, g in tree_flatten(old_grads):
+            assert not np.any(np.isnan(np.asarray(g))), f"NaN gradient in {k}"
+        np.testing.assert_array_equal(np.asarray(old_conv.batch_norm.running_mean), old_prev_mean)
+        np.testing.assert_array_equal(np.asarray(old_conv.batch_norm.running_var), old_prev_var)
+
+        o_real = old_conv(sender, real_src, real_dst, pad_ea, pad_sh, edge_mask=real_mask)
+        mx.eval(o_real, old_conv.batch_norm.running_mean, old_conv.batch_norm.running_var)
+        assert not np.allclose(np.asarray(old_conv.batch_norm.running_var), old_prev_var)
+
+
+def test_sinusoidal_embedding_and_gaussian_smearing_boundary_guards():
+    """Verify ValueError guards on sinusoidal_embedding, get_timestep_embedding, and GaussianSmearing."""
+    t = mx.array([0.0, 0.5, 1.0], dtype=mx.float32)
+
+    for bad_dim in (-2, 0, 1, 2, 3):
+        with pytest.raises(ValueError, match="embedding_dim"):
+            sinusoidal_embedding(t, embedding_dim=bad_dim)
+        with pytest.raises(ValueError, match="embedding_dim"):
+            get_timestep_embedding("sinusoidal", embedding_dim=bad_dim)
+
+    for bad_max_pos in (0.0, -1.0, -10000.0, float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError, match="max_positions"):
+            sinusoidal_embedding(t, embedding_dim=4, max_positions=bad_max_pos)
+
+    # Boundary valid cases work cleanly
+    for valid_dim in (4, 5, 16):
+        emb = sinusoidal_embedding(t, embedding_dim=valid_dim, max_positions=1.0)
+        mx.eval(emb)
+        assert emb.shape == (3, valid_dim)
+        assert not np.any(np.isnan(np.asarray(emb)))
+
+    # GaussianSmearing boundary guards
+    for bad_n in (-1, 0, 1):
+        with pytest.raises(ValueError, match="num_gaussians"):
+            GaussianSmearing(0.0, 5.0, num_gaussians=bad_n)
+    for eq_val in (0.0, 2.5, -3.0):
+        with pytest.raises(ValueError, match="start and stop"):
+            GaussianSmearing(eq_val, eq_val, num_gaussians=10)
+    for bad_start, bad_stop in ((float("nan"), 5.0), (0.0, float("inf")), (float("-inf"), 5.0)):
+        with pytest.raises(ValueError, match="finite"):
+            GaussianSmearing(bad_start, bad_stop, num_gaussians=10)
+
+    # Valid GaussianSmearing cases (including minimal num_gaussians=2 and reversed bounds)
+    for start, stop, n_g in ((0.0, 5.0, 2), (5.0, 0.0, 8)):
+        rbf = GaussianSmearing(start, stop, num_gaussians=n_g)
+        assert tree_flatten(rbf.parameters()) == []
+        out = rbf(mx.array([0.0, 2.5, 5.0], dtype=mx.float32))
+        mx.eval(out)
+        assert out.shape == (3, n_g)
+        assert not np.any(np.isnan(np.asarray(out)))
+
+
+def test_conv_init_helper_strict_key_parity_and_reexports():
+    """Verify factored conv __init__ preserves exact attribute names, strict keys, and re-exports."""
+    # resolve_lm_config re-export from diffdock_mlx.config stays intact
+    assert resolve_lm_config is config_resolve_lm_config
+
+    sh_irreps = o3.Irreps.spherical_harmonics(lmax=1)
+    in_irreps = "4x0e"
+    out_irreps = "4x0e + 2x1o"
+
+    expected_single_fc_bn_keys = {
+        "fc.layers.0.weight",
+        "fc.layers.0.bias",
+        "fc.layers.3.weight",
+        "fc.layers.3.bias",
+        "batch_norm.weight",
+        "batch_norm.bias",
+        "batch_norm.running_mean",
+        "batch_norm.running_var",
+    }
+
+    for faster in (False, True):
+        tp_single = TensorProductConvLayer(
+            in_irreps, sh_irreps, out_irreps, n_edge_features=8, faster=faster
+        )
+        assert tp_single.edge_groups == 1
+        assert tp_single.out_size == o3.Irreps(out_irreps).dim
+        assert tp_single.skip_bn_if_empty is True
+        single_keys = {k for k, _ in tree_flatten(tp_single.parameters())}
+        assert single_keys == expected_single_fc_bn_keys
+        tp_single.load_weights(tree_flatten(tp_single.parameters()), strict=True)
+
+        old_conv = OldTensorProductConvLayer(
+            in_irreps, sh_irreps, out_irreps, n_edge_features=8, faster=faster
+        )
+        assert not hasattr(old_conv, "edge_groups")
+        assert old_conv.out_size == o3.Irreps(out_irreps).dim
+        assert old_conv.skip_bn_if_empty is faster
+        old_keys = {k for k, _ in tree_flatten(old_conv.parameters())}
+        assert old_keys == expected_single_fc_bn_keys
+        old_conv.load_weights(tree_flatten(old_conv.parameters()), strict=True)
+
+    # Multi-group + 3-layer fc key paths
+    tp_mg = TensorProductConvLayer(
+        in_irreps,
+        sh_irreps,
+        out_irreps,
+        n_edge_features=8,
+        edge_groups=2,
+        tp_weights_layers=3,
+        batch_norm=False,
+        faster=True,
+    )
+    mg_keys = {k for k, _ in tree_flatten(tp_mg.parameters())}
+    assert mg_keys == {
+        f"fc.{g}.layers.{idx}.{p}"
+        for g in (0, 1)
+        for idx in (0, 3, 6)
+        for p in ("weight", "bias")
+    }
+    tp_mg.load_weights(tree_flatten(tp_mg.parameters()), strict=True)
+
+    with pytest.raises(ValueError, match="edge_groups"):
+        TensorProductConvLayer(
+            in_irreps, sh_irreps, out_irreps, n_edge_features=8, edge_groups=0
+        )
