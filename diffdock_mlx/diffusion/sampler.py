@@ -32,7 +32,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 import numpy as np
@@ -368,16 +368,16 @@ def _compute_component_update(
             raise ValueError(
                 f"sigma_max ({sigma_max!r}) must be finite and >= sigma_min ({sigma_min!r})"
             )
+        sigma_data = math.exp(
+            temp_sigma_data * math.log(sigma_max)
+            + (1.0 - temp_sigma_data) * math.log(sigma_min)
+        )
+        lam = (sigma_data + sigma) / (sigma_data + sigma / temp_sampling)
+    else:
+        lam = 1.0
 
     if ode:
-        if temp_sampling != 1.0:
-            sigma_data = math.exp(
-                temp_sigma_data * math.log(sigma_max)
-                + (1.0 - temp_sigma_data) * math.log(sigma_min)
-            )
-            lam = (sigma_data + sigma) / (sigma_data + sigma / temp_sampling)
-            return 0.5 * (g ** 2) * dt * lam * score
-        return 0.5 * (g ** 2) * dt * score
+        return 0.5 * (g ** 2) * dt * lam * score
 
     if no_noise:
         z = np.zeros_like(score, dtype=np.float64)
@@ -387,11 +387,6 @@ def _compute_component_update(
         z = rng.standard_normal(score.shape)
 
     if temp_sampling != 1.0:
-        sigma_data = math.exp(
-            temp_sigma_data * math.log(sigma_max)
-            + (1.0 - temp_sigma_data) * math.log(sigma_min)
-        )
-        lam = (sigma_data + sigma) / (sigma_data + sigma / temp_sampling)
         drift = (g ** 2) * dt * (lam + temp_sampling * temp_psi / 2.0) * score
         diffusion = g * math.sqrt(dt * (1.0 + temp_psi)) * z
         return drift + diffusion
@@ -566,158 +561,152 @@ def reverse_diffusion_step(
     )
 
 
-def _is_scalar_number(value: Any) -> bool:
-    if isinstance(value, bool):
-        return False
-    if isinstance(value, (int, float, np.integer, np.floating)):
-        return True
-    return isinstance(value, np.ndarray) and value.ndim == 0
+ScoreNormValue = float | np.ndarray | Sequence[float | None] | None
+ScoreNormMapping = Mapping[str, ScoreNormValue]
+ScoreNormOverride = (
+    ScoreNormMapping
+    | Sequence[ScoreNormMapping | None]
+    | Callable[[int, float | None, float | None], ScoreNormMapping | None]
+    | None
+)
+
+_SO3_OVERRIDE_KEYS: tuple[str, ...] = ("so3", "so3_score_norm", "so3_score_norms", "rot")
+_TORUS_OVERRIDE_KEYS: tuple[str, ...] = ("torus", "torus_score_norm", "torus_score_norms", "tor")
+_ALL_OVERRIDE_KEYS: frozenset[str] = frozenset(_SO3_OVERRIDE_KEYS + _TORUS_OVERRIDE_KEYS)
 
 
-def _extract_step_scalar(
-    spec: Any,
-    *,
-    step_idx: int,
-    actual_steps: int,
-    label: str,
+def _is_bool_like(value: Any) -> bool:
+    return isinstance(value, (bool, np.bool_)) or (
+        isinstance(value, np.ndarray) and value.dtype == np.bool_
+    )
+
+
+def _extract_override_float(
+    value: Any, *, step_idx: int | None, actual_steps: int | None, label: str, allow_seq: bool = True
 ) -> float | None:
-    if spec is None:
-        return None
-    if _is_scalar_number(spec):
-        return float(np.asarray(spec).item())
-    if isinstance(spec, (Sequence, np.ndarray)) and not isinstance(spec, (str, bytes)):
-        arr = np.asarray(spec, dtype=np.float64).reshape(-1)
-        if arr.shape[0] != actual_steps:
-            raise ValueError(
-                f"{label} override length ({arr.shape[0]}) != actual_steps ({actual_steps})"
-            )
-        return float(arr[step_idx])
-    raise TypeError(f"Unsupported {label} override type: {spec.__class__.__name__}")
-
-
-def _parse_single_step_score_norm_override(
-    value: Any,
-) -> tuple[float | None, float | None]:
     if value is None:
-        return None, None
-    if _is_scalar_number(value):
-        return float(np.asarray(value).item()), None
-    if isinstance(value, Mapping):
-        valid_so3_keys = ("so3", "so3_score_norm", "rot")
-        valid_tor_keys = ("torus", "torus_score_norm", "tor")
-        unknown = set(value.keys()) - set(valid_so3_keys) - set(valid_tor_keys)
-        if unknown:
-            raise ValueError(f"Unknown keys in override_score_norm: {sorted(unknown)!r}")
-        so3_ov: float | None = None
-        for k in valid_so3_keys:
-            if value.get(k) is not None:
-                so3_ov = float(np.asarray(value[k]).item())
-                break
-        tor_ov: float | None = None
-        for k in valid_tor_keys:
-            if value.get(k) is not None:
-                tor_ov = float(np.asarray(value[k]).item())
-                break
-        return so3_ov, tor_ov
-    if isinstance(value, (Sequence, np.ndarray)) and not isinstance(value, (str, bytes)):
-        seq = list(value)
-        if len(seq) != 2:
-            raise ValueError(
-                "Single-step sequence override_score_norm must have length 2: "
-                "(so3_score_norm, torus_score_norm)"
-            )
-        return (
-            None if seq[0] is None else float(np.asarray(seq[0]).item()),
-            None if seq[1] is None else float(np.asarray(seq[1]).item()),
+        return None
+    if _is_bool_like(value):
+        raise TypeError(f"{label} override must be a finite number, not bool")
+    if isinstance(value, (int, float, np.integer, np.floating)):
+        out = float(value)
+    elif isinstance(value, np.ndarray):
+        if not (np.issubdtype(value.dtype, np.integer) or np.issubdtype(value.dtype, np.floating)):
+            raise TypeError(f"Unsupported {label} override ndarray dtype: {value.dtype}")
+        if value.ndim == 0:
+            out = float(value.item())
+        elif value.ndim == 1:
+            expected = 1 if actual_steps is None else actual_steps
+            if value.shape[0] != expected:
+                raise ValueError(f"{label} override length ({value.shape[0]}) != expected ({expected})")
+            out = float(value[0 if step_idx is None else step_idx].item())
+        else:
+            raise ValueError(f"{label} override ndarray must be 0-D or 1-D, got shape {value.shape}")
+    elif allow_seq and isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+        if any(_is_bool_like(e) for e in value):
+            raise TypeError(f"{label} override sequence must not contain bool values")
+        expected = 1 if actual_steps is None else actual_steps
+        if len(value) != expected:
+            raise ValueError(f"{label} override length ({len(value)}) != expected ({expected})")
+        return _extract_override_float(
+            value[0 if step_idx is None else step_idx],
+            step_idx=None,
+            actual_steps=None,
+            label=label,
+            allow_seq=False,
         )
-    raise TypeError(f"Unsupported override_score_norm type: {value.__class__.__name__}")
+    else:
+        raise TypeError(f"Unsupported {label} override type: {value.__class__.__name__}")
+    if not math.isfinite(out):
+        raise ValueError(f"{label} override must be finite, got {out!r}")
+    return out
 
 
-def _resolve_step_score_norm_override(
-    override_score_norm: Any | None,
-    *,
-    step_idx: int,
-    actual_steps: int,
-    rot_sigma: float,
-    tor_sigma: float,
+def _parse_score_norm_mapping(
+    mapping: Mapping[str, Any], *, step_idx: int | None, actual_steps: int | None
 ) -> tuple[float | None, float | None]:
-    """Resolve optional per-step or constant ``(so3_score_norm, torus_score_norm)`` overrides."""
+    unknown = set(mapping.keys()) - _ALL_OVERRIDE_KEYS
+    if unknown:
+        raise ValueError(f"Unknown keys in override_score_norm: {sorted(unknown)!r}")
+    out: list[float | None] = []
+    for keys, label in ((_SO3_OVERRIDE_KEYS, "so3_score_norm"), (_TORUS_OVERRIDE_KEYS, "torus_score_norm")):
+        present = [k for k in keys if mapping.get(k) is not None]
+        if len(present) > 1:
+            raise ValueError(f"Conflicting {label} override keys in override_score_norm: {present!r}")
+        out.append(
+            _extract_override_float(
+                mapping[present[0]] if present else None,
+                step_idx=step_idx,
+                actual_steps=actual_steps,
+                label=label,
+            )
+        )
+    return out[0], out[1]
+
+
+def parse_score_norm_override(
+    override_score_norm: ScoreNormOverride,
+    *,
+    step_idx: int | None = None,
+    actual_steps: int | None = None,
+    rot_sigma: float | None = None,
+    tor_sigma: float | None = None,
+) -> tuple[float | None, float | None]:
+    """Parse ``override_score_norm`` into ``(so3_override, torus_override)``.
+
+    :param override_score_norm: ``None``, keyed ``Mapping`` (``so3``/``rot`` and/or
+        ``torus``/``tor`` with finite scalar, 0-D/1-D array, or sequence values), callable
+        ``(step_idx, rot_sigma, tor_sigma) -> Mapping | None``, or (in multi-step mode) a
+        length-``actual_steps`` sequence of ``Mapping | None`` entries.
+    :param step_idx: Zero-based step index for multi-step calls, or ``None``.
+    :param actual_steps: Total executed steps for multi-step calls, or ``None``.
+    :param rot_sigma: Optional rotation noise level passed to callable overrides.
+    :param tor_sigma: Optional torsion noise level passed to callable overrides.
+    :return: Pair ``(so3_override, torus_override)`` of optional finite floats.
+    :raises ValueError: On unknown/conflicting keys, length/shape mismatches, or non-finite values.
+    :raises TypeError: On unsupported, bare positional, or boolean types (including nested bools).
+    :raises IndexError: If ``step_idx`` is outside ``[0, actual_steps)``.
+    """
+    if (step_idx is None) != (actual_steps is None):
+        raise ValueError("step_idx and actual_steps must either both be set or both be None")
+    if step_idx is not None and actual_steps is not None:
+        if isinstance(actual_steps, bool) or actual_steps <= 0:
+            raise ValueError(f"actual_steps must be positive, got {actual_steps!r}")
+        if isinstance(step_idx, bool) or step_idx < 0 or step_idx >= actual_steps:
+            raise IndexError(f"step_idx {step_idx} out of range for actual_steps={actual_steps}")
     if override_score_norm is None:
         return None, None
     if callable(override_score_norm):
-        return _parse_single_step_score_norm_override(
-            override_score_norm(step_idx, rot_sigma, tor_sigma)
+        res = override_score_norm(0 if step_idx is None else step_idx, rot_sigma, tor_sigma)
+        if res is None:
+            return None, None
+        if isinstance(res, Mapping):
+            return _parse_score_norm_mapping(res, step_idx=None, actual_steps=None)
+        raise TypeError(
+            f"Callable override_score_norm must return a Mapping or None, got {res.__class__.__name__}"
         )
-    if _is_scalar_number(override_score_norm):
-        return float(np.asarray(override_score_norm).item()), None
     if isinstance(override_score_norm, Mapping):
-        valid_so3_keys = ("so3", "so3_score_norm", "so3_score_norms", "rot")
-        valid_tor_keys = ("torus", "torus_score_norm", "torus_score_norms", "tor")
-        unknown = set(override_score_norm.keys()) - set(valid_so3_keys) - set(valid_tor_keys)
-        if unknown:
-            raise ValueError(f"Unknown keys in override_score_norm: {sorted(unknown)!r}")
-        so3_spec = None
-        for k in valid_so3_keys:
-            if override_score_norm.get(k) is not None:
-                so3_spec = override_score_norm[k]
-                break
-        tor_spec = None
-        for k in valid_tor_keys:
-            if override_score_norm.get(k) is not None:
-                tor_spec = override_score_norm[k]
-                break
-        return (
-            _extract_step_scalar(
-                so3_spec, step_idx=step_idx, actual_steps=actual_steps, label="so3_score_norm"
-            ),
-            _extract_step_scalar(
-                tor_spec,
-                step_idx=step_idx,
-                actual_steps=actual_steps,
-                label="torus_score_norm",
-            ),
-        )
-    if isinstance(override_score_norm, (Sequence, np.ndarray)) and not isinstance(
-        override_score_norm, (str, bytes)
+        return _parse_score_norm_mapping(override_score_norm, step_idx=step_idx, actual_steps=actual_steps)
+    if (
+        step_idx is not None
+        and actual_steps is not None
+        and isinstance(override_score_norm, Sequence)
+        and not isinstance(override_score_norm, (str, bytes))
     ):
-        seq = list(override_score_norm)
-        if len(seq) == 2:
-            a, b = seq[0], seq[1]
-            # Constant pair of scalars/None: (so3_val, torus_val)
-            if (a is None or _is_scalar_number(a)) and (b is None or _is_scalar_number(b)):
-                return (
-                    None if a is None else float(np.asarray(a).item()),
-                    None if b is None else float(np.asarray(b).item()),
-                )
-            # Pair of per-step arrays/sequences: (so3_norms[T], torus_norms[T])
-            is_per_step_entry_list = (
-                actual_steps == 2
-                and isinstance(override_score_norm, list)
-                and (isinstance(a, (Mapping, tuple)) or isinstance(b, (Mapping, tuple)))
+        if len(override_score_norm) != actual_steps:
+            raise ValueError(
+                f"Per-step sequence override_score_norm length ({len(override_score_norm)}) != actual_steps ({actual_steps})"
             )
-            if not is_per_step_entry_list:
-                return (
-                    _extract_step_scalar(
-                        a,
-                        step_idx=step_idx,
-                        actual_steps=actual_steps,
-                        label="so3_score_norm",
-                    ),
-                    _extract_step_scalar(
-                        b,
-                        step_idx=step_idx,
-                        actual_steps=actual_steps,
-                        label="torus_score_norm",
-                    ),
+        for item in override_score_norm:
+            if item is not None and not isinstance(item, Mapping):
+                raise TypeError(
+                    f"Per-step sequence override_score_norm entries must be Mapping or None, got {item.__class__.__name__}"
                 )
-        if len(seq) == actual_steps:
-            return _parse_single_step_score_norm_override(seq[step_idx])
-        raise ValueError(
-            f"Sequence override_score_norm must have length 2 or actual_steps ({actual_steps}), "
-            f"got {len(seq)}"
-        )
+        entry = override_score_norm[step_idx]
+        return (None, None) if entry is None else _parse_score_norm_mapping(entry, step_idx=None, actual_steps=None)
     raise TypeError(
-        f"Unsupported override_score_norm type: {override_score_norm.__class__.__name__}"
+        f"Unsupported override_score_norm type: {override_score_norm.__class__.__name__}; "
+        "expected Mapping, callable, per-step Sequence[Mapping | None], or None"
     )
 
 
@@ -787,7 +776,7 @@ def sample_poses(
     initial_poses: Sequence[np.ndarray] | None = None,
     sample_rngs: Sequence[np.random.Generator] | None = None,
     rot_g_mode: str | None = None,
-    override_score_norm: Any | None = None,
+    override_score_norm: ScoreNormOverride = None,
     step_noise: Sequence[
         tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None]
     ]
@@ -839,8 +828,9 @@ def sample_poses(
         ``"rldiff"``, or ``"diffdock_pocket"``). Defaults to ``"rldiff"`` in pocket mode
         and ``"diffdock_l"`` in blind mode.
     :param override_score_norm: Optional score-norm override for deterministic golden
-        replay (scalar, ``(so3, torus)`` pair of scalars or length-``actual_steps`` arrays,
-        mapping with ``so3``/``torus`` keys, per-step sequence, or callable).
+        replay (``Mapping`` with ``so3``/``rot`` and/or ``torus``/``tor`` keys holding
+        scalars or length-``actual_steps`` arrays, length-``actual_steps`` sequence of
+        per-step mappings, or callable ``(step_idx, rot_sigma, tor_sigma) -> Mapping | None``).
     :param step_noise: Optional length-``actual_steps`` sequence of
         ``(z_tr, z_rot, z_tor)`` standard normal arrays injected per step for
         deterministic golden-trajectory parity testing.
@@ -866,10 +856,7 @@ def sample_poses(
         DiffDockAllAtomScoreModel,
         prepare_all_atom_score_inputs_batch,
     )
-    from diffdock_mlx.nn.score_model import (
-        prepare_score_inputs_batch,
-        prepare_score_inputs_from_graph,
-    )
+    from diffdock_mlx.nn.score_model import prepare_score_inputs_batch
 
     is_pocket_model = isinstance(score_model, DiffDockAllAtomScoreModel)
     eff_cfg = (
@@ -902,29 +889,22 @@ def sample_poses(
             axis=1,
         )
 
+    n_samples = len(initial_poses) if initial_poses is not None else int(eff_cfg.poses)
+    if sample_rngs is not None:
+        if len(sample_rngs) != n_samples:
+            label = "initial_poses length" if initial_poses is not None else "poses"
+            raise ValueError(
+                f"sample_rngs length ({len(sample_rngs)}) != {label} ({n_samples})"
+            )
+        rngs = list(sample_rngs)
+    else:
+        rngs = [make_sample_rng(eff_seed, complex_id, i) for i in range(n_samples)]
+
     if initial_poses is not None:
         poses: list[np.ndarray] = [
             np.array(p, dtype=np.float32, copy=True) for p in initial_poses
         ]
-        n_samples = len(poses)
-        if sample_rngs is not None:
-            if len(sample_rngs) != n_samples:
-                raise ValueError(
-                    f"sample_rngs length ({len(sample_rngs)}) != initial_poses length ({n_samples})"
-                )
-            rngs = list(sample_rngs)
-        else:
-            rngs = [make_sample_rng(eff_seed, complex_id, i) for i in range(n_samples)]
     else:
-        n_samples = int(eff_cfg.poses)
-        if sample_rngs is not None:
-            if len(sample_rngs) != n_samples:
-                raise ValueError(
-                    f"sample_rngs length ({len(sample_rngs)}) != poses ({n_samples})"
-                )
-            rngs = list(sample_rngs)
-        else:
-            rngs = [make_sample_rng(eff_seed, complex_id, i) for i in range(n_samples)]
         poses = [
             randomize_position(
                 ligand.pos,
@@ -970,6 +950,13 @@ def sample_poses(
     lig_max_radius = float(
         getattr(score_cfg, "lig_max_radius", getattr(score_cfg, "max_radius", 5.0))
     )
+    build_graph_fn = build_all_atom_score_graph if is_pocket_model else build_score_graph
+    prepare_inputs_fn: Any = (
+        prepare_all_atom_score_inputs_batch if is_pocket_model else prepare_score_inputs_batch
+    )
+    prepare_extra_kwargs: dict[str, Any] = (
+        {} if is_pocket_model else {"rec_cache": rec_emb_cache}
+    )
     trajectory: list[list[np.ndarray]] | None = (
         [[p.copy() for p in poses]] if return_trajectory else None
     )
@@ -992,7 +979,7 @@ def sample_poses(
         )
 
         if not eff_cfg.no_model:
-            ov_so3, ov_tor = _resolve_step_score_norm_override(
+            ov_so3, ov_tor = parse_score_norm_override(
                 override_score_norm,
                 step_idx=step_idx,
                 actual_steps=actual_steps,
@@ -1000,14 +987,14 @@ def sample_poses(
                 tor_sigma=tor_sig_f,
             )
             so3_sn = (
-                float(ov_so3)
+                ov_so3
                 if ov_so3 is not None
                 else float(
                     np.asarray(so3.score_norm(rot_sig_f, table=so3_table)).reshape(-1)[0]
                 )
             )
             torus_sn = (
-                float(ov_tor)
+                ov_tor
                 if ov_tor is not None
                 else float(np.asarray(torus.score_norm(tor_sig_f)).reshape(-1)[0])
             )
@@ -1023,9 +1010,9 @@ def sample_poses(
                 tr_np = np.zeros((len(chunk), 3), dtype=np.float32)
                 rot_np = np.zeros((len(chunk), 3), dtype=np.float32)
                 tor_np = np.zeros((len(chunk) * k_rot,), dtype=np.float32)
-            elif is_pocket_model:
+            else:
                 step_graphs = [
-                    build_all_atom_score_graph(
+                    build_graph_fn(
                         ligand=ligand,
                         receptor=receptor,
                         receptor_graph=rec_graph,
@@ -1040,7 +1027,7 @@ def sample_poses(
                     )
                     for idx in chunk
                 ]
-                step_inputs = prepare_all_atom_score_inputs_batch(
+                step_inputs = prepare_inputs_fn(
                     step_graphs=step_graphs,
                     ligand=ligand,
                     esm_embeddings=None,
@@ -1054,6 +1041,7 @@ def sample_poses(
                     torus_score_norm=torus_sn,
                     full_rec_x=resolved_full_rec_x,
                     bucket_pad=bucket_pad,
+                    **prepare_extra_kwargs,
                 )
                 if use_compiled and hasattr(score_model, "compiled_forward"):
                     tr_scores, rot_scores, tor_scores = score_model.compiled_forward(
@@ -1061,67 +1049,6 @@ def sample_poses(
                     )
                 else:
                     tr_scores, rot_scores, tor_scores = score_model(step_inputs)
-                mx.eval(tr_scores, rot_scores, tor_scores)
-                tr_np = np.asarray(tr_scores)
-                rot_np = np.asarray(rot_scores)
-                tor_np = np.asarray(tor_scores)
-            else:
-                step_graphs_blind = [
-                    build_score_graph(
-                        ligand=ligand,
-                        receptor=receptor,
-                        receptor_graph=rec_graph,
-                        lig_pos=poses[idx],
-                        tr_sigma=tr_sig_f,
-                        lig_max_radius=lig_max_radius,
-                        dynamic_max_cross=score_cfg.dynamic_max_cross,
-                        cross_max_distance=score_cfg.cross_max_distance,
-                        cross_cutoff_weight=score_cfg.cross_cutoff_weight,
-                        cross_cutoff_bias=score_cfg.cross_cutoff_bias,
-                        crop_beyond_cutoff=score_cfg.crop_beyond,
-                    )
-                    for idx in chunk
-                ]
-                if len(step_graphs_blind) == 1:
-                    step_inputs_blind = prepare_score_inputs_from_graph(
-                        step_graph=step_graphs_blind[0],
-                        ligand=ligand,
-                        esm_embeddings=None,
-                        t_tr=t_cur,
-                        t_rot=t_cur,
-                        t_tor=t_cur,
-                        tr_sigma=tr_sig_f,
-                        rot_sigma=rot_sig_f,
-                        tor_sigma=tor_sig_f,
-                        so3_score_norm=so3_sn,
-                        torus_score_norm=torus_sn,
-                        rec_cache=rec_emb_cache,
-                        full_rec_x=resolved_full_rec_x,
-                        bucket_pad=bucket_pad,
-                    )
-                else:
-                    step_inputs_blind = prepare_score_inputs_batch(
-                        step_graphs=step_graphs_blind,
-                        ligand=ligand,
-                        esm_embeddings=None,
-                        t_tr=t_cur,
-                        t_rot=t_cur,
-                        t_tor=t_cur,
-                        tr_sigma=tr_sig_f,
-                        rot_sigma=rot_sig_f,
-                        tor_sigma=tor_sig_f,
-                        so3_score_norm=so3_sn,
-                        torus_score_norm=torus_sn,
-                        rec_cache=rec_emb_cache,
-                        full_rec_x=resolved_full_rec_x,
-                        bucket_pad=bucket_pad,
-                    )
-                if use_compiled and hasattr(score_model, "compiled_forward"):
-                    tr_scores, rot_scores, tor_scores = score_model.compiled_forward(
-                        step_inputs_blind
-                    )
-                else:
-                    tr_scores, rot_scores, tor_scores = score_model(step_inputs_blind)
                 mx.eval(tr_scores, rot_scores, tor_scores)
                 tr_np = np.asarray(tr_scores)
                 rot_np = np.asarray(rot_scores)
@@ -1161,8 +1088,10 @@ def sample_poses(
 
 
 __all__ = [
+    "ScoreNormOverride",
     "compute_perturbations",
     "make_sample_rng",
+    "parse_score_norm_override",
     "randomize_position",
     "reverse_diffusion_step",
     "sample_poses",

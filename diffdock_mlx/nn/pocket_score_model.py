@@ -19,6 +19,8 @@ import numpy as np
 from e3nn_mlx import o3
 from mlx import nn
 
+from diffdock_mlx.diffusion.sampler import ScoreNormOverride
+from diffdock_mlx.diffusion.sampler import parse_score_norm_override as _parse_score_norm_override
 from diffdock_mlx.featurization.graph import AllAtomScoreStepGraph, PaddedEdges
 from diffdock_mlx.featurization.ligand import LigandData
 from diffdock_mlx.nn._mixins import (
@@ -41,10 +43,6 @@ from diffdock_mlx.nn.equivariant import (
     get_timestep_embedding,
     resolve_lm_config,
     validate_lig_batch,
-)
-
-ScoreNormOverride = (
-    tuple[float | None, float | None] | Mapping[str, float | None] | float | None
 )
 
 
@@ -97,61 +95,6 @@ class AllAtomScoreModelInputs:
     lig_batch: mx.array | None = None
 
 
-def _parse_score_norm_override(
-    override_score_norm: ScoreNormOverride,
-) -> tuple[float | None, float | None]:
-    """
-    Parse an optional ``override_score_norm`` into ``(so3_override, torus_override)``.
-
-    :param override_score_norm: ``None``, a scalar float overriding ``so3_score_norm``,
-        a 2-element sequence ``(so3_norm, torus_norm)``, or a mapping with keys
-        ``"so3"``/``"so3_score_norm"``/``"rot"`` and/or ``"torus"``/``"torus_score_norm"``/``"tor"``.
-    :return: Pair ``(so3_override, torus_override)`` of optional floats.
-    :raises ValueError: If a sequence override does not have length 2 or mapping keys are unknown.
-    :raises TypeError: If ``override_score_norm`` has an unsupported type.
-    """
-    if override_score_norm is None:
-        return None, None
-    if isinstance(override_score_norm, (int, float, np.floating, np.integer)) and not isinstance(
-        override_score_norm, bool
-    ):
-        return float(override_score_norm), None
-    if isinstance(override_score_norm, Mapping):
-        valid_so3_keys = ("so3", "so3_score_norm", "rot")
-        valid_tor_keys = ("torus", "torus_score_norm", "tor")
-        unknown = set(override_score_norm.keys()) - set(valid_so3_keys) - set(valid_tor_keys)
-        if unknown:
-            raise ValueError(
-                f"Unknown keys in override_score_norm: {sorted(unknown)!r}"
-            )
-        so3_ov: float | None = None
-        for k in valid_so3_keys:
-            if override_score_norm.get(k) is not None:
-                so3_ov = float(override_score_norm[k])  # type: ignore[arg-type]
-                break
-        tor_ov: float | None = None
-        for k in valid_tor_keys:
-            if override_score_norm.get(k) is not None:
-                tor_ov = float(override_score_norm[k])  # type: ignore[arg-type]
-                break
-        return so3_ov, tor_ov
-    if isinstance(override_score_norm, Sequence) and not isinstance(
-        override_score_norm, (str, bytes)
-    ):
-        if len(override_score_norm) != 2:
-            raise ValueError(
-                "Sequence override_score_norm must have length 2: (so3_score_norm, torus_score_norm)"
-            )
-        raw_so3, raw_tor = override_score_norm[0], override_score_norm[1]
-        return (
-            None if raw_so3 is None else float(raw_so3),
-            None if raw_tor is None else float(raw_tor),
-        )
-    raise TypeError(
-        f"Unsupported override_score_norm type: {type(override_score_norm).__name__}"
-    )
-
-
 def _resolve_pocket_score_norms(
     rot_sigma: float,
     tor_sigma: float,
@@ -173,7 +116,11 @@ def _resolve_pocket_score_norms(
         lookup tables and positional ``so3_score_norm`` / ``torus_score_norm``).
     :return: Tuple ``(so3_score_norm, torus_score_norm)`` as Python floats.
     """
-    ov_so3, ov_tor = _parse_score_norm_override(override_score_norm)
+    ov_so3, ov_tor = _parse_score_norm_override(
+        override_score_norm,
+        rot_sigma=rot_sigma,
+        tor_sigma=tor_sigma,
+    )
     eff_so3 = ov_so3 if ov_so3 is not None else so3_score_norm
     eff_tor = ov_tor if ov_tor is not None else torus_score_norm
 
@@ -259,8 +206,8 @@ def prepare_all_atom_score_inputs(
         if ``torus_score_norm`` and ``override_score_norm`` are omitted.
     :param so3_score_norm: Optional precomputed Pocket IGSO(3) expected score norm.
     :param torus_score_norm: Optional precomputed wrapped-normal torus expected score norm.
-    :param override_score_norm: Optional deterministic override (scalar SO(3) norm,
-        ``(so3_norm, torus_norm)`` tuple, or ``{"so3": ..., "torus": ...}`` mapping).
+    :param override_score_norm: Optional deterministic override (``Mapping`` with
+        ``so3``/``rot`` and/or ``torus``/``tor`` keys, or callable returning one).
     :param bucket_pad: When ``True``, pad edge arrays to fixed buckets for ``mx.compile``.
     :param num_graphs: Number of disjoint poses packed in the super-graph.
     :param lig_batch: Optional ``(N_lig,)`` int32 pose-index mapping when ``num_graphs > 1``.

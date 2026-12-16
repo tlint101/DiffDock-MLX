@@ -5,17 +5,19 @@ from __future__ import annotations
 import gc
 import hashlib
 import os
+import sys
 import tempfile
 from collections.abc import Sequence
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-import mlx.core as mx
 import numpy as np
-from safetensors import SafetensorError
-from safetensors.numpy import load_file, save_file
 
-from diffdock_mlx.esm2.model import DEFAULT_ESM2_MODEL_ID, ESM2Model
+if TYPE_CHECKING:
+    from diffdock_mlx.esm2.model import ESM2Model
 
+# Kept in sync with diffdock_mlx.esm2.model.DEFAULT_ESM2_MODEL_ID to avoid eager MLX/HF imports.
+DEFAULT_ESM2_MODEL_ID = "facebook/esm2_t33_650M_UR50D"
 DEFAULT_ESM2_CACHE_DIR = Path.home() / ".cache" / "diffdock-mlx" / "esm2"
 _EMBEDDING_KEY = "embedding"
 _EMBEDDING_DIM = 1280
@@ -53,6 +55,9 @@ def _load_cached_embedding(path: Path, expected_len: int) -> np.ndarray | None:
     """Load a cached ``(L, D)`` float32 embedding, returning ``None`` on miss or corruption."""
     if not path.is_file():
         return None
+    from safetensors import SafetensorError
+    from safetensors.numpy import load_file
+
     try:
         tensors = load_file(str(path))
         emb = tensors.get(_EMBEDDING_KEY)
@@ -65,6 +70,8 @@ def _load_cached_embedding(path: Path, expected_len: int) -> np.ndarray | None:
 
 def _save_cached_embedding_atomic(path: Path, embedding: np.ndarray) -> None:
     """Write a ``(L, D)`` float32 embedding to ``path`` atomically via temp file + rename."""
+    from safetensors.numpy import save_file
+
     path.parent.mkdir(parents=True, exist_ok=True)
     arr = np.ascontiguousarray(embedding, dtype=np.float32)
     fd, tmp_name = tempfile.mkstemp(
@@ -88,6 +95,8 @@ def _load_esm2_model(
     model_dir: Path | str | None = None,
 ) -> ESM2Model:
     """Instantiate and load the ESM-2 model (isolated helper for clean test spying)."""
+    from diffdock_mlx.esm2.model import ESM2Model
+
     return ESM2Model.from_pretrained(model_id, local_dir=model_dir)
 
 
@@ -162,7 +171,9 @@ def compute_or_load_esm2_chain_embeddings(
         finally:
             del esm_model
             gc.collect()
-            mx.clear_cache()
+            mx_mod = sys.modules.get("mlx.core")
+            if mx_mod is not None:
+                mx_mod.clear_cache()
 
     return [arr for arr in per_chain if arr is not None]
 
@@ -201,6 +212,7 @@ def compute_or_load_esm2_embeddings(
 
 __all__ = [
     "DEFAULT_ESM2_CACHE_DIR",
+    "DEFAULT_ESM2_MODEL_ID",
     "compute_or_load_esm2_chain_embeddings",
     "compute_or_load_esm2_embeddings",
     "esm2_cache_key",

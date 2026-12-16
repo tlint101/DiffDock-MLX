@@ -30,16 +30,14 @@ import numpy as np
 if TYPE_CHECKING:
     import mlx.core as mx
 
+from diffdock_mlx.diffusion import _cache
+from diffdock_mlx.diffusion import so3 as _so3
 from diffdock_mlx.diffusion.so3 import (
-    _CORRUPT_CACHE_ERRORS,
-    _INITIAL_DEFAULT_TABLES_CACHE_DIR,
-    DEFAULT_TABLES_CACHE_DIR,
-    _atomic_write,
-    _is_file_safe,
-    _resolve_tables_cache_dir,
     apply_so3_rotation,
     axis_angle_to_matrix,
 )
+
+DEFAULT_TABLES_CACHE_DIR: Path = _cache.DEFAULT_TABLES_CACHE_DIR
 
 X_MIN: float = 1e-5
 X_N: int = 5000
@@ -65,7 +63,7 @@ _CACHED_TABLES: dict[Path, TorusTables] = {}
 _CACHED_SCORE_NORMS: dict[Path, np.ndarray] = {}
 _SCORE_NORM_OVERRIDE: np.ndarray | float | dict[int, float] | None = None
 
-ScoreNormOverride = (
+TorusScoreNormOverride = (
     np.ndarray
     | float
     | Mapping[float, float]
@@ -75,17 +73,9 @@ ScoreNormOverride = (
 
 
 def _resolve_cache_dir(cache_dir: Path | str | None = None) -> Path:
-    """
-    Resolve the effective lookup-table cache directory for torus tables.
-
-    :param cache_dir: Explicit cache directory override, or ``None`` for default.
-    :return: Expanded cache directory ``Path``.
-    """
-    if cache_dir is not None:
-        return Path(cache_dir).expanduser()
-    if DEFAULT_TABLES_CACHE_DIR != _INITIAL_DEFAULT_TABLES_CACHE_DIR:
-        return Path(DEFAULT_TABLES_CACHE_DIR).expanduser()
-    return _resolve_tables_cache_dir(None)
+    return _cache.resolve_tables_cache_dir(
+        cache_dir, module_defaults=(DEFAULT_TABLES_CACHE_DIR, _so3.DEFAULT_TABLES_CACHE_DIR)
+    )
 
 
 def _sigma_to_index(sigma: float | np.ndarray) -> np.ndarray | int:
@@ -112,7 +102,7 @@ def _sigma_to_index(sigma: float | np.ndarray) -> np.ndarray | int:
     return clipped
 
 
-def set_score_norm_override(values: ScoreNormOverride) -> None:
+def set_score_norm_override(values: TorusScoreNormOverride) -> None:
     """Inject (or clear with ``None``) an explicit ``score_norm_`` override for parity tests.
 
     Accepts:
@@ -155,7 +145,7 @@ def set_score_norm_override(values: ScoreNormOverride) -> None:
 
 
 @contextmanager
-def override_score_norm(values: ScoreNormOverride) -> Iterator[None]:
+def override_score_norm(values: TorusScoreNormOverride) -> Iterator[None]:
     """Temporarily override ``torus.score_norm`` (e.g. from ``score_model_golden.npz``)."""
     global _SCORE_NORM_OVERRIDE
     prev = _SCORE_NORM_OVERRIDE
@@ -241,40 +231,16 @@ def _compute_torus_tables() -> TorusTables:
     )
 
 
-def _save_npy_atomic(path: Path, arr: np.ndarray) -> bool:
-    return _atomic_write(path, lambda tmp: np.save(tmp, arr), suffix=".npy")
-
-
-def _save_tables_atomic(path: Path, tables: TorusTables) -> bool:
-    return _atomic_write(
-        path,
-        lambda tmp: np.savez(
-            tmp,
-            p_table=tables.p_table,
-            score_table=tables.score_table,
-            score_norm_table=tables.score_norm_table,
-        ),
-        suffix=".npz",
-    )
-
-
 def _load_tables_from_disk(path: Path) -> TorusTables | None:
-    if not _is_file_safe(path):
-        return None
-    try:
-        with np.load(path, allow_pickle=False) as data:
-            p_tab = np.asarray(data["p_table"], dtype=np.float64)
-            s_tab = np.asarray(data["score_table"], dtype=np.float64)
-            sn_tab = np.asarray(data["score_norm_table"], dtype=np.float64)
-        if (
-            p_tab.shape != (SIGMA_N + 1, X_N + 1)
-            or s_tab.shape != (SIGMA_N + 1, X_N + 1)
-            or sn_tab.shape != (SIGMA_N + 1,)
-        ):
-            return None
-        return TorusTables(p_table=p_tab, score_table=s_tab, score_norm_table=sn_tab)
-    except _CORRUPT_CACHE_ERRORS:
-        return None
+    loaded = _cache.load_npz_arrays(
+        path,
+        {
+            "p_table": (SIGMA_N + 1, X_N + 1),
+            "score_table": (SIGMA_N + 1, X_N + 1),
+            "score_norm_table": (SIGMA_N + 1,),
+        },
+    )
+    return TorusTables(**loaded) if loaded is not None else None
 
 
 def _load_score_norm_table(cache_dir: Path | str | None = None) -> np.ndarray:
@@ -286,44 +252,21 @@ def _load_score_norm_table(cache_dir: Path | str | None = None) -> np.ndarray:
     """
     root = _resolve_cache_dir(cache_dir)
     sn_path = root / _TORUS_SCORE_NORM_FILENAME
-    if sn_path in _CACHED_SCORE_NORMS:
-        return _CACHED_SCORE_NORMS[sn_path]
-
     full_path = root / _TORUS_CACHE_FILENAME
-    if full_path in _CACHED_TABLES:
-        arr = _CACHED_TABLES[full_path].score_norm_table
-        _CACHED_SCORE_NORMS[sn_path] = arr
+    arr = _cache.load_cached_1d_table(
+        sn_path,
+        full_path,
+        npz_key="score_norm_table",
+        expected_len=SIGMA_N + 1,
+        sn_cache=_CACHED_SCORE_NORMS,
+        tables_cache=_CACHED_TABLES,
+        table_attr="score_norm_table",
+    )
+    if arr is not None:
         return arr
 
-    if _is_file_safe(sn_path):
-        try:
-            loaded = np.load(sn_path, allow_pickle=False)
-            if not isinstance(loaded, np.ndarray):
-                if hasattr(loaded, "close"):
-                    loaded.close()
-            else:
-                arr = np.asarray(loaded, dtype=np.float64)
-                if arr.ndim == 1 and arr.shape == (SIGMA_N + 1,):
-                    arr = np.ascontiguousarray(arr, dtype=np.float64)
-                    _CACHED_SCORE_NORMS[sn_path] = arr
-                    return arr
-        except _CORRUPT_CACHE_ERRORS:
-            pass
-
-    if _is_file_safe(full_path):
-        try:
-            with np.load(full_path, allow_pickle=False) as data:
-                arr_npz = np.asarray(data["score_norm_table"], dtype=np.float64)
-            if arr_npz.ndim == 1 and arr_npz.shape == (SIGMA_N + 1,):
-                arr = np.ascontiguousarray(arr_npz, dtype=np.float64)
-                _save_npy_atomic(sn_path, arr)
-                _CACHED_SCORE_NORMS[sn_path] = arr
-                return arr
-        except _CORRUPT_CACHE_ERRORS:
-            pass
-
     _, _, arr = _compute_torus_chunks(store_full_tables=False)
-    _save_npy_atomic(sn_path, arr)
+    _cache.save_npy_atomic(sn_path, arr)
     _CACHED_SCORE_NORMS[sn_path] = arr
     return arr
 
@@ -337,24 +280,21 @@ def get_torus_tables(cache_dir: Path | str | None = None) -> TorusTables:
     :return: Precomputed :class:`TorusTables` instance.
     """
     root = _resolve_cache_dir(cache_dir)
-    cache_path = root / _TORUS_CACHE_FILENAME
-    if cache_path in _CACHED_TABLES:
-        return _CACHED_TABLES[cache_path]
-
-    recomputed = False
-    tables = _load_tables_from_disk(cache_path)
-    if tables is None:
-        tables = _compute_torus_tables()
-        _save_tables_atomic(cache_path, tables)
-        recomputed = True
-
-    sn_path = root / _TORUS_SCORE_NORM_FILENAME
-    if recomputed or not _is_file_safe(sn_path):
-        _save_npy_atomic(sn_path, tables.score_norm_table)
-
-    _CACHED_TABLES[cache_path] = tables
-    _CACHED_SCORE_NORMS[sn_path] = tables.score_norm_table
-    return tables
+    return _cache.load_or_compute_tables(
+        root / _TORUS_CACHE_FILENAME,
+        root / _TORUS_SCORE_NORM_FILENAME,
+        tables_cache=_CACHED_TABLES,
+        sn_cache=_CACHED_SCORE_NORMS,
+        sn_attr="score_norm_table",
+        load_fn=_load_tables_from_disk,
+        compute_fn=_compute_torus_tables,
+        save_fn=lambda p, t: _cache.save_npz_atomic(
+            p,
+            p_table=t.p_table,
+            score_table=t.score_table,
+            score_norm_table=t.score_norm_table,
+        ),
+    )
 
 
 def _x_to_index(x_wrapped: np.ndarray) -> np.ndarray:
@@ -624,7 +564,7 @@ __all__ = [
     "SIGMA_N",
     "X_MIN",
     "X_N",
-    "ScoreNormOverride",
+    "TorusScoreNormOverride",
     "TorusTables",
     "align_conformer_kabsch",
     "get_torus_tables",

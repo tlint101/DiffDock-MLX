@@ -9,23 +9,17 @@ while caching precomputed lookup tables cleanly under
 
 from __future__ import annotations
 
-import contextlib
-import logging
-import os
 import sys
-import tempfile
-import zipfile
-from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, overload
 
 import numpy as np
 
+from diffdock_mlx.diffusion import _cache
+
 if TYPE_CHECKING:
     import mlx.core as mx
-
-logger = logging.getLogger(__name__)
 
 MIN_EPS: float = 0.0005
 MAX_EPS: float = 4.0
@@ -42,62 +36,7 @@ POCKET_L_EXPANSION: int = 2000
 
 VALID_SO3_TABLES: tuple[str, ...] = ("diffdock_l", "pocket")
 
-_CORRUPT_CACHE_ERRORS: tuple[type[BaseException], ...] = (
-    OSError,
-    ValueError,
-    KeyError,
-    TypeError,
-    EOFError,
-    zipfile.BadZipFile,
-)
-
-
-def _is_file_safe(path: Path) -> bool:
-    """
-    Return whether ``path`` is a readable regular file, treating ``OSError`` as ``False``.
-
-    :param path: Filesystem path to inspect.
-    :return: ``True`` if ``path`` exists and is a regular file, ``False`` otherwise.
-    """
-    try:
-        return path.is_file()
-    except OSError:
-        return False
-
-
-def _resolve_default_tables_cache_dir() -> Path:
-    """
-    Resolve the default lookup-table cache directory safely across environments.
-
-    Honors ``XDG_CACHE_HOME`` when set to an absolute path (expanding ``~``);
-    otherwise uses ``Path.home() / ".cache"``, falling back to
-    ``tempfile.gettempdir()`` when ``HOME`` is empty or user home resolution
-    raises ``RuntimeError`` (e.g. minimal containers/HPC environments).
-
-    :return: Resolved default tables cache directory ``Path``.
-    """
-    xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
-    if xdg:
-        try:
-            xdg_path = Path(xdg).expanduser()
-        except RuntimeError:
-            xdg_path = None
-        if xdg_path is not None and xdg_path.is_absolute():
-            return xdg_path / "diffdock-mlx" / "tables"
-
-    home_env = os.environ.get("HOME")
-    if home_env is not None and not home_env.strip():
-        return Path(tempfile.gettempdir()) / "diffdock-mlx" / "tables"
-
-    try:
-        home = Path.home()
-    except RuntimeError:
-        return Path(tempfile.gettempdir()) / "diffdock-mlx" / "tables"
-    return home / ".cache" / "diffdock-mlx" / "tables"
-
-
-_INITIAL_DEFAULT_TABLES_CACHE_DIR: Path = _resolve_default_tables_cache_dir()
-DEFAULT_TABLES_CACHE_DIR: Path = _INITIAL_DEFAULT_TABLES_CACHE_DIR
+DEFAULT_TABLES_CACHE_DIR: Path = _cache.DEFAULT_TABLES_CACHE_DIR
 _SO3_CACHE_FILENAME = "so3_tables_v1.npz"
 _SO3_SCORE_NORM_FILENAME = "so3_exp_score_norm_v1.npy"
 _POCKET_SO3_CACHE_FILENAME = "pocket_so3_tables_v1.npz"
@@ -105,18 +44,7 @@ _POCKET_SO3_SCORE_NORM_FILENAME = "pocket_so3_exp_score_norm_v1.npy"
 
 
 def _resolve_tables_cache_dir(cache_dir: Path | str | None = None) -> Path:
-    """
-    Resolve the effective lookup-table cache directory for a call.
-
-    :param cache_dir: Explicit cache directory override, or ``None`` to resolve
-        from :data:`DEFAULT_TABLES_CACHE_DIR` / ``XDG_CACHE_HOME`` / ``HOME``.
-    :return: Expanded cache directory ``Path``.
-    """
-    if cache_dir is not None:
-        return Path(cache_dir).expanduser()
-    if DEFAULT_TABLES_CACHE_DIR != _INITIAL_DEFAULT_TABLES_CACHE_DIR:
-        return Path(DEFAULT_TABLES_CACHE_DIR).expanduser()
-    return _resolve_default_tables_cache_dir()
+    return _cache.resolve_tables_cache_dir(cache_dir, module_defaults=(DEFAULT_TABLES_CACHE_DIR,))
 
 
 @dataclass(frozen=True)
@@ -243,88 +171,35 @@ def _compute_so3_tables(spec: _SO3TableSpec = _DIFFDOCK_L_SPEC) -> SO3Tables:
     )
 
 
-def _atomic_write(path: Path, writer: Callable[[str], None], *, suffix: str) -> bool:
-    """
-    Write ``path`` atomically via a same-directory temp file and ``os.replace``.
-
-    Degrades gracefully on read-only or unwritable cache directories (``OSError``),
-    logging a warning and returning ``False`` so callers continue in memory.
-
-    :param path: Destination cache file path.
-    :param writer: Callable accepting a temporary filename and writing the payload.
-    :param suffix: File extension suffix for the temporary file.
-    :return: ``True`` on successful atomic write, ``False`` if skipped due to ``OSError``.
-    """
-    tmp_name: str | None = None
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp_name = tempfile.mkstemp(
-            dir=str(path.parent),
-            prefix=f".{path.stem}.",
-            suffix=suffix,
-        )
-        os.close(fd)
-        writer(tmp_name)
-        os.replace(tmp_name, path)
-        return True
-    except OSError as exc:
-        if tmp_name is not None:
-            with contextlib.suppress(OSError):
-                if os.path.exists(tmp_name):
-                    os.unlink(tmp_name)
-        logger.warning(
-            "Unable to write lookup-table cache %s (%s); continuing with in-memory table.",
-            path,
-            exc,
-        )
-        return False
-    except Exception:
-        if tmp_name is not None:
-            with contextlib.suppress(OSError):
-                if os.path.exists(tmp_name):
-                    os.unlink(tmp_name)
-        raise
-
-
-def _save_exp_score_norm_atomic(path: Path, arr: np.ndarray) -> bool:
-    """
-    Atomically write a 1-D float64 ``exp_score_norms`` array to ``path``.
-
-    :param path: Destination ``.npy`` file path.
-    :param arr: 1-D array of expected score norms.
-    :return: ``True`` if written to disk, ``False`` if skipped on ``OSError``.
-    """
-    return _atomic_write(
-        path,
-        lambda tmp: np.save(tmp, np.ascontiguousarray(arr, dtype=np.float64)),
-        suffix=".npy",
-    )
-
-
 def _load_exp_score_norm_from_disk(
     path: Path, spec: _SO3TableSpec = _DIFFDOCK_L_SPEC
 ) -> np.ndarray | None:
-    """
-    Load and validate a cached 1-D ``exp_score_norms`` ``.npy`` table if present.
+    return _cache.load_npy_1d(path, spec.n_eps)
 
-    :param path: Path to the ``.npy`` cache file.
-    :param spec: Grid specification used to validate the loaded shape.
-    :return: Contiguous float64 array of shape ``(spec.n_eps,)`` or ``None``.
-    """
-    if not _is_file_safe(path):
-        return None
-    try:
-        loaded = np.load(path, allow_pickle=False)
-        if not isinstance(loaded, np.ndarray):
-            if hasattr(loaded, "close"):
-                loaded.close()
-            return None
-        arr = np.asarray(loaded, dtype=np.float64)
-        if arr.ndim != 1 or arr.shape != (spec.n_eps,):
-            return None
-        return np.ascontiguousarray(arr, dtype=np.float64)
-    except _CORRUPT_CACHE_ERRORS:
-        return None
+
+def _save_tables_atomic(path: Path, tables: SO3Tables) -> bool:
+    return _cache.save_npz_atomic(
+        path,
+        omegas_array=tables.omegas_array,
+        cdf_vals=tables.cdf_vals,
+        score_norms=tables.score_norms,
+        exp_score_norms=tables.exp_score_norms,
+    )
+
+
+def _load_tables_from_disk(
+    path: Path, spec: _SO3TableSpec = _DIFFDOCK_L_SPEC
+) -> SO3Tables | None:
+    loaded = _cache.load_npz_arrays(
+        path,
+        {
+            "omegas_array": (spec.x_n,),
+            "cdf_vals": (spec.n_eps, spec.x_n),
+            "score_norms": (spec.n_eps, spec.x_n),
+            "exp_score_norms": (spec.n_eps,),
+        },
+    )
+    return SO3Tables(**loaded) if loaded is not None else None
 
 
 def _get_exp_score_norms(
@@ -347,79 +222,24 @@ def _get_exp_score_norms(
     spec = _resolve_table_spec(table)
     root = _resolve_tables_cache_dir(cache_dir)
     sn_path = root / spec.score_norm_cache_filename
-    if sn_path in _CACHED_EXP_SCORE_NORMS:
-        return _CACHED_EXP_SCORE_NORMS[sn_path]
-
     tables_path = root / spec.cache_filename
-    if tables_path in _CACHED_TABLES:
-        arr = _CACHED_TABLES[tables_path].exp_score_norms
-        _CACHED_EXP_SCORE_NORMS[sn_path] = arr
-        return arr
-
-    arr = _load_exp_score_norm_from_disk(sn_path, spec=spec)
+    arr = _cache.load_cached_1d_table(
+        sn_path,
+        tables_path,
+        npz_key="exp_score_norms",
+        expected_len=spec.n_eps,
+        sn_cache=_CACHED_EXP_SCORE_NORMS,
+        tables_cache=_CACHED_TABLES,
+        table_attr="exp_score_norms",
+    )
     if arr is not None:
-        _CACHED_EXP_SCORE_NORMS[sn_path] = arr
         return arr
-
-    if _is_file_safe(tables_path):
-        try:
-            with np.load(tables_path, allow_pickle=False) as data:
-                arr_npz = np.asarray(data["exp_score_norms"], dtype=np.float64)
-            if arr_npz.ndim == 1 and arr_npz.shape == (spec.n_eps,):
-                arr = np.ascontiguousarray(arr_npz, dtype=np.float64)
-                _save_exp_score_norm_atomic(sn_path, arr)
-                _CACHED_EXP_SCORE_NORMS[sn_path] = arr
-                return arr
-        except _CORRUPT_CACHE_ERRORS:
-            pass
 
     tables = _compute_so3_tables(spec=spec)
     _save_tables_atomic(tables_path, tables)
-    _save_exp_score_norm_atomic(sn_path, tables.exp_score_norms)
+    _cache.save_npy_atomic(sn_path, tables.exp_score_norms)
     _CACHED_EXP_SCORE_NORMS[sn_path] = tables.exp_score_norms
     return tables.exp_score_norms
-
-
-def _save_tables_atomic(path: Path, tables: SO3Tables) -> bool:
-    return _atomic_write(
-        path,
-        lambda tmp: np.savez(
-            tmp,
-            omegas_array=tables.omegas_array,
-            cdf_vals=tables.cdf_vals,
-            score_norms=tables.score_norms,
-            exp_score_norms=tables.exp_score_norms,
-        ),
-        suffix=".npz",
-    )
-
-
-def _load_tables_from_disk(
-    path: Path, spec: _SO3TableSpec = _DIFFDOCK_L_SPEC
-) -> SO3Tables | None:
-    if not _is_file_safe(path):
-        return None
-    try:
-        with np.load(path, allow_pickle=False) as data:
-            omegas = np.asarray(data["omegas_array"], dtype=np.float64)
-            cdf = np.asarray(data["cdf_vals"], dtype=np.float64)
-            sn = np.asarray(data["score_norms"], dtype=np.float64)
-            esn = np.asarray(data["exp_score_norms"], dtype=np.float64)
-        if (
-            omegas.shape != (spec.x_n,)
-            or cdf.shape != (spec.n_eps, spec.x_n)
-            or sn.shape != (spec.n_eps, spec.x_n)
-            or esn.shape != (spec.n_eps,)
-        ):
-            return None
-        return SO3Tables(
-            omegas_array=omegas,
-            cdf_vals=cdf,
-            score_norms=sn,
-            exp_score_norms=esn,
-        )
-    except _CORRUPT_CACHE_ERRORS:
-        return None
 
 
 def get_so3_tables(
@@ -442,24 +262,16 @@ def get_so3_tables(
     """
     spec = _resolve_table_spec(table)
     root = _resolve_tables_cache_dir(cache_dir)
-    cache_path = root / spec.cache_filename
-    if cache_path in _CACHED_TABLES:
-        return _CACHED_TABLES[cache_path]
-
-    recomputed = False
-    tables = _load_tables_from_disk(cache_path, spec=spec)
-    if tables is None:
-        tables = _compute_so3_tables(spec=spec)
-        _save_tables_atomic(cache_path, tables)
-        recomputed = True
-
-    sn_path = root / spec.score_norm_cache_filename
-    if recomputed or not _is_file_safe(sn_path):
-        _save_exp_score_norm_atomic(sn_path, tables.exp_score_norms)
-
-    _CACHED_TABLES[cache_path] = tables
-    _CACHED_EXP_SCORE_NORMS[sn_path] = tables.exp_score_norms
-    return tables
+    return _cache.load_or_compute_tables(
+        root / spec.cache_filename,
+        root / spec.score_norm_cache_filename,
+        tables_cache=_CACHED_TABLES,
+        sn_cache=_CACHED_EXP_SCORE_NORMS,
+        sn_attr="exp_score_norms",
+        load_fn=lambda p: _load_tables_from_disk(p, spec=spec),
+        compute_fn=lambda: _compute_so3_tables(spec=spec),
+        save_fn=_save_tables_atomic,
+    )
 
 
 def get_pocket_so3_tables(cache_dir: Path | str | None = None) -> SO3Tables:
