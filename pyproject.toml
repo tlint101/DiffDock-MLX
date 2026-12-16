@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "diffdock-mlx"
-version = "0.2.0"
+version = "0.2.1"
 description = "Implementation of DiffDock on MLX for Apple Silicon"
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -23,6 +23,8 @@ dependencies = [
     "tqdm",
     "vina-metal>=0.2.0",
     "posebusters>=0.6",
+    "meeko>=0.6.1",
+    "pandas>=2.2",
 ]
 
 [project.optional-dependencies]
@@ -36,7 +38,6 @@ convert = [
 tutorial = [
     "ipykernel>=7.4.0",
     "ipywidgets",
-    "pandas",
 ]
 
 [project.urls]
@@ -50,11 +51,16 @@ diffdock-mlx-convert = "diffdock_mlx.convert:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["diffdock_mlx"]
+exclude = ["**/.DS_Store"]
+
+[tool.hatch.build.targets.sdist]
+exclude = ["**/.DS_Store"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 markers = [
-    "pytorch: tests requiring PyTorch reference environment",
+    "smoke: fast end-to-end import, weight load, and blind + pocket docking smoke checks",
+    "slow: full-length Metal GPU docking integration tests",
 ]
 
 [tool.ruff]

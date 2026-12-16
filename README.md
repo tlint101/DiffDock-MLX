@@ -35,7 +35,7 @@ pip install -e .
 
 ## DiffDock PyTorch vs DiffDock-MLX
 
-Measured on **M4 Mac Mini(32gb RAM)**, DiffDock PyTorch CPU adn MPS implementation speeds vs DiffDock-MLX on pure MLX.
+Measured on **M4 Mac Mini (32gb RAM)**, DiffDock PyTorch CPU adn MPS implementation speeds vs DiffDock-MLX on pure MLX.
 
 ![DiffDock Docking on Apple M4 (32 GB RAM): PyTorch (CPU) vs. PyTorch (MPS GPU) vs. MLX (Metal GPU)](https://raw.githubusercontent.com/tlint101/DiffDock-MLX/main/img/benchmark.png)
 *Left: Blind docking speed on Apple M4 (10 poses for one molecule). Right: Confidence parity for top confidence pose across 298 random molecules docked to 6moa. Teh shaded band highlights variance between two random seeds (n = 50).*
@@ -47,8 +47,6 @@ Measured on **M4 Mac Mini(32gb RAM)**, DiffDock PyTorch CPU adn MPS implementati
 | `6moa` | 109 / `A` | `89.97 s` | `47.90 s` *(17/19 NaN-clamped)* | **`28.60 s`** | `2.20 GiB` | **`3.15×`** | **`1.67×`** |
 | `4Y4D` (rigid) | 330 / `A` | `139.37 s` | `80.97 s` | **`43.33 s`** | `3.97 GiB` | **`3.22×`** | **`1.87×`** |
 | `1a0q` | 416 / `L, H` | `183.81 s` | `133.17 s` | **`58.80 s`** | `5.80 GiB` | **`3.13×`** | **`2.26×`** |
-
-*PyTorch (MPS GPU) uses the patched + `PYTORCH_ENABLE_MPS_FALLBACK=1`. Enabling default VinaMetal in-place scoring to DiffDock-MLX adds only `~1.3–1.6 s` (`29.86 s` on `6moa`, `44.97 s` on `4Y4D`).*
 
 ---
 

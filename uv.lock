@@ -118,15 +118,17 @@ wheels = [
 
 [[package]]
 name = "diffdock-mlx"
-version = "0.2.0"
+version = "0.2.1"
 source = { editable = "." }
 dependencies = [
     { name = "biopython" },
     { name = "e3nn-mlx" },
     { name = "huggingface-hub" },
+    { name = "meeko" },
     { name = "mlx" },
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
+    { name = "pandas" },
     { name = "posebusters" },
     { name = "pyyaml" },
     { name = "rdkit" },
@@ -148,7 +150,6 @@ test = [
 tutorial = [
     { name = "ipykernel" },
     { name = "ipywidgets" },
-    { name = "pandas" },
 ]
 
 [package.metadata]
@@ -158,9 +159,10 @@ requires-dist = [
     { name = "huggingface-hub" },
     { name = "ipykernel", marker = "extra == 'tutorial'", specifier = ">=7.4.0" },
     { name = "ipywidgets", marker = "extra == 'tutorial'" },
+    { name = "meeko", specifier = ">=0.6.1" },
     { name = "mlx", specifier = ">=0.31" },
     { name = "numpy" },
-    { name = "pandas", marker = "extra == 'tutorial'" },
+    { name = "pandas", specifier = ">=2.2" },
     { name = "posebusters", specifier = ">=0.6" },
     { name = "pytest", marker = "extra == 'test'" },
     { name = "pyyaml" },
