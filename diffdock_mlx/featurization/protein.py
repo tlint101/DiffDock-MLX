@@ -29,7 +29,7 @@ from diffdock_mlx.featurization.ligand import (
 )
 
 _PERIODIC_TABLE = GetPeriodicTable()
-_WATER_RESNAMES: frozenset[str] = frozenset({"HOH", "WAT"})
+_WATER_RESNAMES: frozenset[str] = frozenset({"HOH", "WAT", "DOD"})
 
 # Exact verbatim amino-acid maps from `.ref/DiffDock/datasets/constants.py`.
 AA_SHORT_TO_LONG: dict[str, str] = {
@@ -382,8 +382,9 @@ def _featurize_pdb_atom(atom: Any, resname: str) -> tuple[list[int], int]:
     """Compute 4-column ``rec_atom_feature_dims`` features and atomic number for a BioPython atom.
 
     Matches ``DiffDock-Pocket/datasets/process_mols.py:get_rec_atom_feat`` and
-    ``get_rec_misc_atom_feat`` verbatim, including ``element == 'CD' -> 'C'`` mapping
-    and case-normalized periodic-table lookup (e.g. ``'ZN' -> 'Zn'``).
+    ``get_rec_misc_atom_feat`` verbatim, including ``element == 'CD' -> 'C'`` mapping,
+    hydrogen-isotope normalization (``'D'``/``'T' -> 'H'`` so deuterium/tritium are
+    filtered as hydrogens), and case-normalized periodic-table lookup (e.g. ``'ZN' -> 'Zn'``).
 
     :param atom: Resolved BioPython ``Atom`` instance.
     :param resname: Stripped parent residue name (e.g. ``'ALA'``, ``'ATP'``, ``'CAD'``).
@@ -395,8 +396,11 @@ def _featurize_pdb_atom(atom: Any, resname: str) -> tuple[list[int], int]:
     if not raw_elem:
         alpha = "".join(ch for ch in atom_name if ch.isalpha())
         raw_elem = alpha[:1] if alpha else ""
-    if raw_elem.upper() == "CD":
+    raw_elem_upper = raw_elem.upper()
+    if raw_elem_upper == "CD":
         raw_elem = "C"
+    elif raw_elem_upper in ("D", "T"):
+        raw_elem = "H"
 
     atomic_num = -1
     if raw_elem:
@@ -506,16 +510,16 @@ def parse_receptor_pdb(
     chains (while keeping ``chain_sequences`` strictly polymer-only so ESM-2 alignment
     is never corrupted).
 
-    :param pdb_path: Path to the receptor ``.pdb`` file.
+    :param pdb_path: Path to the receptor ``.pdb`` file (supports ``~`` expansion).
     :param all_atoms: If ``True``, also extract receptor heavy-atom coordinates,
         4-column ``rec_atom_feature_dims`` features, and ``atom_to_res_index``.
     :param center: If ``True`` (default), subtract ``original_center = mean(ca_coords)``
         from ``ca_coords`` (and ``atom_coords`` / ``hetatm_coords`` when present),
         matching upstream ``utils/inference_utils.py:231-239``.
     :param include_hetatm: If ``True`` (and ``all_atoms=True``), also collect non-water
-        (``resname not in {"HOH", "WAT"}``) ``HETATM`` / cofactor heavy atoms across
-        all chains (stripping hydrogens via ``atomic_num != 1`` and mapping element
-        ``'CD' -> 'C'``) for integration during :func:`crop_receptor_to_pocket`.
+        (``resname not in {"HOH", "WAT", "DOD"}``) ``HETATM`` / cofactor heavy atoms across
+        all chains (stripping hydrogens/deuterium/tritium via ``atomic_num != 1`` and mapping
+        element ``'CD' -> 'C'``) for integration during :func:`crop_receptor_to_pocket`.
     :param atom_mode: Which all-atom representation(s) to extract when ``all_atoms=True``:
         ``"all"`` (default, backward-compatible: canonical ProDy ``atom_*`` plus
         ``pocket_atom_*`` and ``pdb_atom_*``), ``"blind"`` (canonical ProDy ``atom_*``
@@ -532,7 +536,7 @@ def parse_receptor_pdb(
             f"Invalid atom_mode={atom_mode!r}; expected one of {_VALID_ATOM_MODES}"
         )
 
-    path = Path(pdb_path)
+    path = Path(pdb_path).expanduser()
     if not path.is_file():
         raise FileNotFoundError(f"Receptor PDB file does not exist: {path}")
 

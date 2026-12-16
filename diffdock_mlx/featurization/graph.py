@@ -755,6 +755,49 @@ def _build_radius_rec_edges(
     )
 
 
+def _resolve_receptor_atoms(
+    receptor: ReceptorData,
+    *,
+    require_features: bool = True,
+    require_to_res: bool = True,
+) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None]:
+    """
+    Resolve active receptor heavy-atom arrays with ``pdb_atom_*`` fallback.
+
+    Preserves canonical ``atom_*`` arrays whenever populated (keeping ``atom_mode="all"``
+    and ``atom_mode="blind"`` bit-exact) and falls back to ``pdb_atom_*`` when
+    ``atom_coords is None`` (e.g. uncropped ``atom_mode="pocket"`` receptors).
+
+    :param receptor: All-atom ``ReceptorData`` instance.
+    :param require_features: If ``True``, require non-``None`` atom feature arrays.
+    :param require_to_res: If ``True``, require non-``None`` atom-to-residue index arrays.
+    :return: Tuple ``(atom_coords, atom_features, atom_to_res_index)``.
+    :raises ValueError: If required receptor heavy-atom arrays are missing.
+    """
+    if receptor.atom_coords is not None:
+        coords = receptor.atom_coords
+        feats = receptor.atom_features
+        to_res = receptor.atom_to_res_index
+        prefix = "atom"
+    elif receptor.pdb_atom_coords is not None:
+        coords = receptor.pdb_atom_coords
+        feats = receptor.pdb_atom_features
+        to_res = receptor.pdb_atom_to_res_index
+        prefix = "pdb_atom"
+    else:
+        raise ValueError("ReceptorData does not contain all-atom coordinates")
+
+    if require_features and feats is None:
+        raise ValueError(
+            f"ReceptorData has {prefix}_coords set but is missing {prefix}_features"
+        )
+    if require_to_res and to_res is None:
+        raise ValueError(
+            f"ReceptorData has {prefix}_coords set but is missing {prefix}_to_res_index"
+        )
+    return coords, feats, to_res
+
+
 def build_receptor_graph(
     receptor: ReceptorData,
     *,
@@ -821,8 +864,10 @@ def build_receptor_graph(
     if not receptor.all_atoms:
         return ReceptorGraph(rec_edge_index=rec_edge_index)
 
-    assert receptor.atom_coords is not None
-    assert receptor.atom_to_res_index is not None
+    atom_coords, _, atom_to_res_index = _resolve_receptor_atoms(
+        receptor, require_features=False, require_to_res=True
+    )
+    assert atom_to_res_index is not None
 
     k_atom = (
         int(atom_max_neighbors)
@@ -830,13 +875,13 @@ def build_receptor_graph(
         else (32 if use_pocket_rec else 1000)
     )
     atom_edge_index = knn_graph(
-        receptor.atom_coords, k=k_atom, loop=False, flow="source_to_target"
+        atom_coords, k=k_atom, loop=False, flow="source_to_target"
     )
 
     atom_rec_edge_index = np.stack(
         [
-            np.arange(receptor.num_atoms, dtype=np.int64),
-            receptor.atom_to_res_index.astype(np.int64),
+            np.arange(atom_coords.shape[0], dtype=np.int64),
+            atom_to_res_index.astype(np.int64),
         ],
         axis=0,
     )
@@ -914,20 +959,26 @@ def crop_beyond(
                 residues_to_keep=residues_to_keep,
                 all_residues_kept=True,
             )
-        assert receptor.atom_coords is not None
-        assert receptor.atom_features is not None
-        assert receptor.atom_to_res_index is not None
-        assert receptor_graph.atom_edge_index is not None
-        assert receptor_graph.atom_rec_edge_index is not None
+        atom_coords, atom_features, atom_to_res_index = _resolve_receptor_atoms(
+            receptor, require_features=True, require_to_res=True
+        )
+        assert atom_features is not None and atom_to_res_index is not None
+        if (
+            receptor_graph.atom_edge_index is None
+            or receptor_graph.atom_rec_edge_index is None
+        ):
+            raise ValueError(
+                "crop_beyond(all_atoms=True) requires ReceptorGraph built from all-atom ReceptorData"
+            )
         return CroppedReceptor(
             ca_coords=rec_f32,
             residue_features=receptor.residue_features,
             rec_edge_index=receptor_graph.rec_edge_index,
             residues_to_keep=residues_to_keep,
             all_residues_kept=True,
-            atom_coords=receptor.atom_coords,
-            atom_features=receptor.atom_features,
-            atom_to_res_index=receptor.atom_to_res_index,
+            atom_coords=atom_coords,
+            atom_features=atom_features,
+            atom_to_res_index=atom_to_res_index,
             atom_edge_index=receptor_graph.atom_edge_index,
             atom_rec_edge_index=receptor_graph.atom_rec_edge_index,
         )
@@ -945,11 +996,17 @@ def crop_beyond(
             all_residues_kept=False,
         )
 
-    assert receptor.atom_coords is not None
-    assert receptor.atom_features is not None
-    assert receptor.atom_to_res_index is not None
-    assert receptor_graph.atom_edge_index is not None
-    assert receptor_graph.atom_rec_edge_index is not None
+    atom_coords, atom_features, _ = _resolve_receptor_atoms(
+        receptor, require_features=True, require_to_res=True
+    )
+    assert atom_features is not None
+    if (
+        receptor_graph.atom_edge_index is None
+        or receptor_graph.atom_rec_edge_index is None
+    ):
+        raise ValueError(
+            "crop_beyond(all_atoms=True) requires ReceptorGraph built from all-atom ReceptorData"
+        )
 
     atom_to_res = receptor_graph.atom_rec_edge_index[1]
     atoms_to_keep = residues_to_keep[atom_to_res]
@@ -967,8 +1024,8 @@ def crop_beyond(
         rec_edge_index=kept_rec_edges,
         residues_to_keep=residues_to_keep,
         all_residues_kept=False,
-        atom_coords=receptor.atom_coords[atoms_to_keep],
-        atom_features=receptor.atom_features[atoms_to_keep],
+        atom_coords=atom_coords[atoms_to_keep],
+        atom_features=atom_features[atoms_to_keep],
         atom_to_res_index=new_atom_to_res,
         atom_edge_index=new_atom_edges,
         atom_rec_edge_index=new_atom_rec_edges,
@@ -1200,13 +1257,14 @@ def build_confidence_graph(
         residues_to_keep = cropped.residues_to_keep
         all_residues_kept = cropped.all_residues_kept
     else:
-        assert receptor.atom_coords is not None
-        assert receptor.atom_features is not None
+        atom_pos, atom_feats_opt, _ = _resolve_receptor_atoms(
+            receptor, require_features=True, require_to_res=False
+        )
+        assert atom_feats_opt is not None
         rec_pos = receptor.ca_coords
         rec_feats = receptor.residue_features
         rec_edges = receptor_graph.rec_edge_index
-        atom_pos = receptor.atom_coords
-        atom_feats = receptor.atom_features
+        atom_feats = atom_feats_opt
         atom_edges = receptor_graph.atom_edge_index
         ar_edges = receptor_graph.atom_rec_edge_index
         residues_to_keep = np.ones((receptor.num_residues,), dtype=bool)
@@ -1352,13 +1410,14 @@ def build_all_atom_score_graph(
         residues_to_keep = cropped.residues_to_keep
         all_residues_kept = cropped.all_residues_kept
     else:
-        assert receptor.atom_coords is not None
-        assert receptor.atom_features is not None
+        atom_pos, atom_feats_opt, _ = _resolve_receptor_atoms(
+            receptor, require_features=True, require_to_res=False
+        )
+        assert atom_feats_opt is not None
         rec_pos = receptor.ca_coords
         rec_feats = receptor.residue_features
         rec_edges = receptor_graph.rec_edge_index
-        atom_pos = receptor.atom_coords
-        atom_feats = receptor.atom_features
+        atom_feats = atom_feats_opt
         atom_edges = receptor_graph.atom_edge_index
         ar_edges = receptor_graph.atom_rec_edge_index
         residues_to_keep = np.ones((receptor.num_residues,), dtype=bool)

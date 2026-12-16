@@ -90,32 +90,103 @@ def get_t_schedule(
     inf_sched_beta: float = 1.0,
     t_max: float = 1.0,
 ) -> np.ndarray:
-    """Construct the reverse diffusion time schedule matching upstream ``diffusion_utils.py``.
+    """
+    Construct the reverse diffusion time schedule matching upstream ``diffusion_utils.py``.
 
     Returns a float64 array of length ``inference_steps`` starting at ``t_max`` and
     ending at the final positive step before ``0.0`` (e.g. for ``inference_steps=20,
     alpha=1, beta=1``: ``[1.0, 0.95, ..., 0.05]``).
+
+    :param sigma_schedule: Schedule name (currently ``"expbeta"``).
+    :param inference_steps: Number of schedule grid points (must be ``>= 1``).
+    :param inf_sched_alpha: Beta distribution shape ``alpha > 0``.
+    :param inf_sched_beta: Beta distribution shape ``beta > 0``.
+    :param t_max: Starting diffusion time in ``(0, 1]``.
+    :return: Contiguous float64 schedule array of shape ``(inference_steps,)``.
+    :raises ValueError: If ``inference_steps <= 0``, ``sigma_schedule`` is unsupported,
+        ``inf_sched_alpha <= 0``, ``inf_sched_beta <= 0``, ``t_max`` is outside ``(0, 1]``,
+        or any parameter is non-finite.
     """
-    if inference_steps <= 0:
-        raise ValueError(f"inference_steps must be positive, got {inference_steps}")
+    if isinstance(inference_steps, bool) or inference_steps <= 0:
+        raise ValueError(f"inference_steps must be positive, got {inference_steps!r}")
     if sigma_schedule == "expbeta":
-        lin_max = beta.cdf(t_max, a=inf_sched_alpha, b=inf_sched_beta)
+        if (
+            isinstance(inf_sched_alpha, bool)
+            or not math.isfinite(inf_sched_alpha)
+            or inf_sched_alpha <= 0.0
+        ):
+            raise ValueError(
+                f"inf_sched_alpha must be finite and positive, got {inf_sched_alpha!r}"
+            )
+        if (
+            isinstance(inf_sched_beta, bool)
+            or not math.isfinite(inf_sched_beta)
+            or inf_sched_beta <= 0.0
+        ):
+            raise ValueError(
+                f"inf_sched_beta must be finite and positive, got {inf_sched_beta!r}"
+            )
+        if (
+            isinstance(t_max, bool)
+            or not math.isfinite(t_max)
+            or t_max <= 0.0
+            or t_max > 1.0
+        ):
+            raise ValueError(f"t_max must be finite and in (0, 1], got {t_max!r}")
+        lin_max = float(beta.cdf(t_max, a=inf_sched_alpha, b=inf_sched_beta))
         c = np.linspace(lin_max, 0.0, inference_steps + 1)[:-1]
         return np.asarray(beta.ppf(c, a=inf_sched_alpha, b=inf_sched_beta), dtype=np.float64)
     raise ValueError(f"Unsupported sigma_schedule: {sigma_schedule!r}")
 
 
 def get_step_dt(schedule: np.ndarray, step_idx: int, actual_steps: int) -> float:
-    """Compute exact upstream step size ``dt`` at ``step_idx`` (``sampling.py:98-100``).
+    """
+    Compute exact upstream step size ``dt`` at ``step_idx`` (``sampling.py:98-100``).
 
     For ``step_idx < actual_steps - 1``: ``schedule[step_idx] - schedule[step_idx + 1]``.
     For the final step ``step_idx == actual_steps - 1``: ``schedule[step_idx]``.
+
+    :param schedule: Non-empty 1-D reverse-diffusion time schedule array.
+    :param step_idx: Zero-based step index in ``[0, actual_steps)``.
+    :param actual_steps: Number of executed steps in ``[1, len(schedule)]``.
+    :return: Positive step size ``dt`` as ``float``.
+    :raises ValueError: If ``schedule`` is not a non-empty 1-D array or ``actual_steps``
+        is outside ``[1, len(schedule)]``.
+    :raises IndexError: If ``step_idx`` is outside ``[0, actual_steps)``.
     """
-    if step_idx < 0 or step_idx >= actual_steps:
+    sched = np.asarray(schedule, dtype=np.float64)
+    if sched.ndim != 1 or sched.shape[0] == 0:
+        raise ValueError(
+            f"schedule must be a non-empty 1-D array, got shape {sched.shape}"
+        )
+    if isinstance(actual_steps, bool) or actual_steps < 1 or actual_steps > sched.shape[0]:
+        raise ValueError(
+            f"actual_steps ({actual_steps}) must be in [1, len(schedule)={sched.shape[0]}]"
+        )
+    if isinstance(step_idx, bool) or step_idx < 0 or step_idx >= actual_steps:
         raise IndexError(f"step_idx {step_idx} out of range for actual_steps={actual_steps}")
     if step_idx < actual_steps - 1:
-        return float(schedule[step_idx] - schedule[step_idx + 1])
-    return float(schedule[step_idx])
+        return float(sched[step_idx] - sched[step_idx + 1])
+    return float(sched[step_idx])
+
+
+def _validate_sigma_bounds(sigma_min: float, sigma_max: float) -> tuple[float, float]:
+    """
+    Validate finite noise-scale bounds ``0 < sigma_min <= sigma_max``.
+
+    :param sigma_min: Minimum noise scale bound.
+    :param sigma_max: Maximum noise scale bound.
+    :return: Validated ``(sigma_min, sigma_max)`` float tuple.
+    :raises ValueError: If either bound is non-finite, ``sigma_min <= 0``, or
+        ``sigma_max < sigma_min``.
+    """
+    if isinstance(sigma_min, bool) or not math.isfinite(sigma_min) or sigma_min <= 0.0:
+        raise ValueError(f"sigma_min must be finite and positive, got {sigma_min!r}")
+    if isinstance(sigma_max, bool) or not math.isfinite(sigma_max) or sigma_max < sigma_min:
+        raise ValueError(
+            f"sigma_max ({sigma_max!r}) must be finite and >= sigma_min ({sigma_min!r})"
+        )
+    return float(sigma_min), float(sigma_max)
 
 
 def _diffusion_g(
@@ -127,11 +198,14 @@ def _diffusion_g(
     SDE diffusion coefficient ``sigma * sqrt(2 * ln(sigma_max / sigma_min))``.
 
     :param sigma: Noise scale at the current timestep.
-    :param sigma_min: Minimum noise scale bound.
-    :param sigma_max: Maximum noise scale bound.
+    :param sigma_min: Minimum noise scale bound (``> 0``).
+    :param sigma_max: Maximum noise scale bound (``>= sigma_min``).
     :return: Diffusion coefficient ``g(t)``.
+    :raises ValueError: If ``sigma_min <= 0``, ``sigma_max < sigma_min``, or either bound
+        is non-finite.
     """
-    return sigma * math.sqrt(2.0 * math.log(sigma_max / sigma_min))
+    s_min, s_max = _validate_sigma_bounds(sigma_min, sigma_max)
+    return sigma * math.sqrt(2.0 * math.log(s_max / s_min))
 
 
 g_tr = g_tor = _diffusion_g
@@ -153,21 +227,23 @@ def g_rot(
       ``2 * sigma * sqrt(ln(sigma_max / sigma_min))``.
 
     :param sigma: Rotational noise scale ``rot_sigma(t)``.
-    :param sigma_min: Minimum rotational noise scale bound.
-    :param sigma_max: Maximum rotational noise scale bound.
+    :param sigma_min: Minimum rotational noise scale bound (``> 0``).
+    :param sigma_max: Maximum rotational noise scale bound (``>= sigma_min``).
     :param rot_g_mode: Coefficient convention (``"diffdock_l"``, ``"rldiff"``, or
         ``"diffdock_pocket"``).
     :return: Rotational diffusion coefficient ``rot_g(t)``.
-    :raises ValueError: If ``rot_g_mode`` is not in :data:`VALID_ROT_G_MODES`.
+    :raises ValueError: If ``rot_g_mode`` is not in :data:`VALID_ROT_G_MODES` or
+        sigma bounds are invalid.
     """
     mode = str(rot_g_mode).strip().lower()
+    if mode not in VALID_ROT_G_MODES:
+        raise ValueError(
+            f"Unsupported rot_g_mode {rot_g_mode!r}; expected one of {VALID_ROT_G_MODES}."
+        )
+    s_min, s_max = _validate_sigma_bounds(sigma_min, sigma_max)
     if mode in ("diffdock_l", "rldiff"):
-        return sigma * math.sqrt(2.0 * math.log(sigma_max / sigma_min))
-    if mode == "diffdock_pocket":
-        return 2.0 * sigma * math.sqrt(math.log(sigma_max / sigma_min))
-    raise ValueError(
-        f"Unsupported rot_g_mode {rot_g_mode!r}; expected one of {VALID_ROT_G_MODES}."
-    )
+        return sigma * math.sqrt(2.0 * math.log(s_max / s_min))
+    return 2.0 * sigma * math.sqrt(math.log(s_max / s_min))
 
 
 def diffusion_coefficients(

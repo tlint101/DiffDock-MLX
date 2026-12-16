@@ -10,14 +10,14 @@ from __future__ import annotations
 
 import logging
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 from rdkit import Chem, RDLogger
-from rdkit.Chem import AllChem
+from rdkit.Chem import AllChem, GetPeriodicTable
 from rdkit.Chem.rdchem import BondType as BT
 
 from diffdock_mlx.config import SUPPORTED_LIGAND_SUFFIXES
@@ -26,6 +26,22 @@ from diffdock_mlx.config import SUPPORTED_LIGAND_SUFFIXES
 # surfacing explicit Python exceptions on failures.
 RDLogger.DisableLog("rdApp.*")
 _logger = logging.getLogger(__name__)
+_PERIODIC_TABLE = GetPeriodicTable()
+_PDBQT_SKIP_RECORDS: frozenset[str] = frozenset(
+    {"ROOT", "ENDROOT", "BRANCH", "ENDBRANCH", "TORSDOF", "REMARK"}
+)
+_AUTODOCK_ATOM_TYPE_TO_ELEMENT: dict[str, str] = {
+    "A": "C",
+    "CL": "Cl",
+    "BR": "Br",
+    "OA": "O",
+    "NA": "N",
+    "SA": "S",
+    "HD": "H",
+    "NS": "N",
+    "OS": "O",
+    "HS": "H",
+}
 
 # Exact verbatim feature tables from `.ref/DiffDock/datasets/process_mols.py:24-57`.
 ALLOWABLE_FEATURES: dict[str, list[Any]] = {
@@ -134,14 +150,97 @@ def safe_index(allowable: Sequence[Any], value: Any) -> int:
         return len(allowable) - 1
 
 
+def _map_pdbqt_atom_type(raw_type: str) -> str | None:
+    """
+    Map an AutoDock/Vina PDBQT atom type to a 1- or 2-letter PDB element symbol.
+
+    Preserves exact TitleCase 2-letter chemical elements (e.g. ``'Na'``, ``'Cl'``,
+    ``'Br'``, ``'Fe'``), maps AutoDock4 atom types (``'A' -> 'C'``, ``'CL' -> 'Cl'``,
+    ``'BR' -> 'Br'``, ``'OA' -> 'O'``, ``'NA' -> 'N'``, ``'SA' -> 'S'``,
+    ``'HD' -> 'H'``, ``'NS' -> 'N'``, ``'OS' -> 'O'``, ``'HS' -> 'H'``), and falls
+    back to case-normalized periodic-table validation for standard 1/2-letter elements.
+
+    :param raw_type: Raw AutoDock atom-type token extracted from a PDBQT atom line.
+    :return: Valid PDB element symbol (1–2 characters), or ``None`` if unrecognized.
+    """
+    tok = raw_type.strip()
+    if not tok or len(tok) > 2 or not tok.isalpha():
+        return None
+    if len(tok) == 2 and tok[0].isupper() and tok[1].islower():
+        try:
+            if _PERIODIC_TABLE.GetAtomicNumber(tok) > 0:
+                return tok
+        except (RuntimeError, ValueError):
+            pass
+    upper = tok.upper()
+    if upper in _AUTODOCK_ATOM_TYPE_TO_ELEMENT:
+        return _AUTODOCK_ATOM_TYPE_TO_ELEMENT[upper]
+    cand = tok.lower().capitalize()
+    try:
+        if _PERIODIC_TABLE.GetAtomicNumber(cand) > 0:
+            return cand
+    except (RuntimeError, ValueError):
+        pass
+    return None
+
+
+def _pdbqt_lines_to_pdb_block(lines: Iterable[str]) -> str:
+    """
+    Convert PDBQT text lines into a clean RDKit-readable PDB block.
+
+    Strips trailing line endings before slicing columns 1–66 (preventing doubled
+    newlines after short records such as ``ROOT``), drops PDBQT-only records
+    (``ROOT``, ``ENDROOT``, ``BRANCH``, ``ENDBRANCH``, ``TORSDOF``, ``REMARK``),
+    and pads ``ATOM  ``/``HETATM`` lines to column 76 before appending mapped
+    2-character element symbols in columns 77–78.
+
+    :param lines: Iterable of raw text lines read from a ``.pdbqt`` file.
+    :return: PDB-formatted string suitable for ``Chem.MolFromPDBBlock``.
+    """
+    pdb_lines: list[str] = []
+    for line in lines:
+        raw = line.rstrip("\r\n")
+        stripped = raw.strip()
+        if not stripped:
+            continue
+        record = stripped.split(None, 1)[0].upper()
+        if record in _PDBQT_SKIP_RECORDS:
+            continue
+        base = raw[:66]
+        if raw.startswith(("ATOM  ", "HETATM")):
+            tail_tokens = raw[76:].split()
+            if tail_tokens:
+                raw_type = tail_tokens[-1]
+            else:
+                charge_tokens = raw[66:].split()
+                raw_type = charge_tokens[-1] if charge_tokens else ""
+            elem = _map_pdbqt_atom_type(raw_type)
+            if elem is not None:
+                pdb_lines.append(f"{base.ljust(76)}{elem:>2}\n")
+            else:
+                pdb_lines.append(f"{base}\n")
+        else:
+            pdb_lines.append(f"{base}\n")
+    return "".join(pdb_lines)
+
+
 def read_molecule(
     molecule_file: str | Path,
     *,
     sanitize: bool = True,
     remove_hs: bool = False,
 ) -> Chem.Mol:
-    """Load an RDKit molecule from ``.mol2``, ``.sdf``, ``.pdbqt``, or ``.pdb``."""
-    path = Path(molecule_file)
+    """
+    Load an RDKit molecule from ``.mol2``, ``.sdf``, ``.pdbqt``, or ``.pdb``.
+
+    :param molecule_file: Path to the input ligand structure file (supports ``~`` expansion).
+    :param sanitize: Run ``Chem.SanitizeMol`` after reading (default ``True``).
+    :param remove_hs: Strip hydrogens via ``Chem.RemoveAllHs`` after reading (default ``False``).
+    :return: Parsed RDKit ``Chem.Mol`` instance.
+    :raises FileNotFoundError: If ``molecule_file`` does not exist on disk.
+    :raises ValueError: If the file extension is unsupported or RDKit fails to parse the file.
+    """
+    path = Path(molecule_file).expanduser()
     if not path.is_file():
         raise FileNotFoundError(f"Ligand file does not exist: {path}")
 
@@ -154,7 +253,7 @@ def read_molecule(
         mol = supplier[0] if len(supplier) > 0 else None
     elif lower.endswith(".pdbqt"):
         with open(path, encoding="utf-8") as fh:
-            pdb_block = "".join(f"{line[:66]}\n" for line in fh)
+            pdb_block = _pdbqt_lines_to_pdb_block(fh)
         mol = Chem.MolFromPDBBlock(pdb_block, sanitize=False, removeHs=False)
     elif lower.endswith(".pdb"):
         mol = Chem.MolFromPDBFile(path_str, sanitize=False, removeHs=False)
@@ -415,14 +514,14 @@ def get_transformation_mask(
                 comp_v = comp
 
         if comp_u is not None and comp_v is not None and comp_u is not comp_v:
-            # For connected molecules this is identical to
-            # `sorted(nx.connected_components(G2), key=len)[0]` (including tie-break by
-            # smallest minimum node index because components are generated in ascending order
-            # and Python's `min` returns the first minimum on ties).
-            if len(components) == 2:
-                smaller = min(components, key=len)
-            else:
-                smaller = min((comp_u, comp_v), key=len)
+            # Select the smaller of {comp_u, comp_v} in deterministic `components` order
+            # (ascending smallest node index, matching `sorted(nx.connected_components(G2),
+            # key=len)[0]` for connected graphs and breaking multi-fragment ties consistently
+            # regardless of covalent edge orientation).
+            smaller = min(
+                (c for c in components if c is comp_u or c is comp_v),
+                key=len,
+            )
 
             if len(smaller) > 1:
                 if u in smaller:
@@ -454,7 +553,16 @@ def get_transformation_mask(
 
 
 def _load_input_mol(ligand_description: str | Path) -> Chem.Mol:
-    """Parse a SMILES string or structure file into a fresh RDKit ``Chem.Mol``."""
+    """
+    Parse a SMILES string or structure file into a fresh RDKit ``Chem.Mol``.
+
+    :param ligand_description: SMILES string or path to a supported ligand structure
+        file (``.mol2``, ``.sdf``, ``.pdbqt``, or ``.pdb``).
+    :return: Sanitized RDKit ``Chem.Mol`` (preserving explicit hydrogens).
+    :raises FileNotFoundError: If a ``Path`` or supported-suffix file path does not exist.
+    :raises ValueError: If ``ligand_description`` is empty or cannot be parsed as a
+        SMILES string or supported structure file.
+    """
     if isinstance(ligand_description, Path):
         return read_molecule(ligand_description, sanitize=True, remove_hs=False)
 
@@ -462,9 +570,14 @@ def _load_input_mol(ligand_description: str | Path) -> Chem.Mol:
     if not desc:
         raise ValueError("ligand_description must be a non-empty SMILES string or file path")
 
-    # Prefer reading as file when path already exists on disk.
+    # Prefer reading as file when path already exists on disk (guarding >255-char SMILES).
     candidate = Path(desc)
-    if candidate.is_file():
+    try:
+        candidate = candidate.expanduser()
+        is_existing_file = candidate.is_file()
+    except OSError:
+        is_existing_file = False
+    if is_existing_file:
         return read_molecule(candidate, sanitize=True, remove_hs=False)
 
     # Try SMILES (matching upstream `utils/inference_utils.py:192`).
@@ -472,8 +585,9 @@ def _load_input_mol(ligand_description: str | Path) -> Chem.Mol:
     if mol is not None:
         return mol
 
-    # Otherwise attempt file reading to emit a helpful path/format error.
-    if desc.lower().endswith(SUPPORTED_LIGAND_SUFFIXES) or "/" in desc or "\\" in desc:
+    # Otherwise attempt file reading only for supported suffixes so invalid stereo
+    # SMILES containing '/' or '\' raise a clean ValueError instead of FileNotFoundError.
+    if desc.lower().endswith(SUPPORTED_LIGAND_SUFFIXES):
         return read_molecule(candidate, sanitize=True, remove_hs=False)
 
     raise ValueError(f"RDKit could not parse ligand as SMILES or file path: {desc!r}")

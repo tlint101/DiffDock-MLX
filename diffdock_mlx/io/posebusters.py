@@ -19,9 +19,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from diffdock_mlx.config import REDOCK_PB_MODES, VALID_PB_MODES
+from diffdock_mlx.config import REDOCK_PB_MODES, SUPPORTED_LIGAND_SUFFIXES, VALID_PB_MODES
 
 logger = logging.getLogger(__name__)
+
+_SUPPORTED_TRUE_LIGAND_SUFFIXES: frozenset[str] = frozenset({*SUPPORTED_LIGAND_SUFFIXES, ".mol"})
 
 
 @dataclass(frozen=True)
@@ -66,7 +68,7 @@ def load_receptor_mol(protein_pdb: Path | str) -> Any:
     """
     from rdkit import Chem
 
-    rec_path = Path(protein_pdb)
+    rec_path = Path(protein_pdb).expanduser()
     if not rec_path.is_file():
         raise FileNotFoundError(f"Receptor file does not exist: {rec_path}")
 
@@ -114,20 +116,31 @@ def _resolve_true_ligand(true_ligand: Path | str | Any) -> Any:
     verbatim, converts ``.pdbqt`` files to an RDKit ``Mol`` via ``read_molecule``, and copies
     in-memory RDKit ``Mol`` instances without mutating the caller's object.
 
-    :param true_ligand: Reference 3D ligand path or RDKit ``Chem.Mol``.
+    :param true_ligand: Reference 3D ligand path (``.sdf``/``.mol``/``.mol2``/``.pdb``/``.pdbqt``)
+        or RDKit ``Chem.Mol``.
     :return: Resolved ``Path`` or copied RDKit ``Chem.Mol`` suitable for ``mol_true``.
     :raises FileNotFoundError: If a path-like ``true_ligand`` does not exist on disk.
-    :raises ValueError: If a ``.pdbqt`` file fails to load via RDKit.
+    :raises ValueError: If a path has an unsupported extension or a ``.pdbqt`` file fails to load
+        via RDKit.
+    :raises TypeError: If ``true_ligand`` is neither a path (``str`` / ``Path``) nor an RDKit
+        ``Chem.Mol``.
     """
     from rdkit import Chem
 
     if isinstance(true_ligand, (str, Path)):
-        ref_path = Path(true_ligand)
+        ref_path = Path(true_ligand).expanduser()
+        suffix = ref_path.suffix.lower()
+        if suffix not in _SUPPORTED_TRUE_LIGAND_SUFFIXES:
+            raise ValueError(
+                f"Unsupported reference ligand file format {ref_path.suffix!r} for PoseBusters "
+                f"redock mode (expected one of {sorted(_SUPPORTED_TRUE_LIGAND_SUFFIXES)}): "
+                f"{ref_path}"
+            )
         if not ref_path.is_file():
             raise FileNotFoundError(
                 f"Reference ligand file for PoseBusters redock mode does not exist: {ref_path}"
             )
-        if ref_path.suffix.lower() == ".pdbqt":
+        if suffix == ".pdbqt":
             from diffdock_mlx.featurization.ligand import read_molecule
 
             mol = read_molecule(ref_path, sanitize=False, remove_hs=False)
@@ -136,7 +149,10 @@ def _resolve_true_ligand(true_ligand: Path | str | Any) -> Any:
         return ref_path
     if isinstance(true_ligand, Chem.Mol):
         return Chem.Mol(true_ligand)
-    return true_ligand
+    raise TypeError(
+        "true_ligand must be a file path (str | Path) or an RDKit Chem.Mol, "
+        f"got {type(true_ligand).__name__}"
+    )
 
 
 def evaluate_poses_posebusters(
@@ -165,11 +181,14 @@ def evaluate_poses_posebusters(
         omits internal energy).
     :param receptor_mol: Optional pre-parsed receptor RDKit ``Chem.Mol`` from
         :func:`load_receptor_mol` for reuse across batch ligands.
-    :param true_ligand: Reference 3D ligand file path (``.sdf``/``.mol2``/``.pdb``/``.pdbqt``)
-        or RDKit ``Chem.Mol``; required when ``mode`` is ``"redock"`` or ``"redock_fast"``.
+    :param true_ligand: Reference 3D ligand file path (``.sdf``/``.mol``/``.mol2``/``.pdb``/
+        ``.pdbqt``) or RDKit ``Chem.Mol``; required when ``mode`` is ``"redock"`` or
+        ``"redock_fast"``.
     :return: List of :class:`PoseBustersResult` aligned 1-to-1 with ``pose_mols``.
-    :raises ValueError: If ``mode`` is not in ``VALID_PB_MODES``, or if ``mode`` is
-        ``"redock"``/``"redock_fast"`` and ``true_ligand`` is ``None``.
+    :raises ValueError: If ``mode`` is not in ``VALID_PB_MODES``, if ``mode`` is
+        ``"redock"``/``"redock_fast"`` and ``true_ligand`` is ``None``, or if ``true_ligand``
+        has an unsupported file extension.
+    :raises TypeError: If ``true_ligand`` is neither a path nor an RDKit ``Chem.Mol``.
     :raises FileNotFoundError: If ``true_ligand`` is a path that does not exist on disk.
     :raises RuntimeError: If ``posebusters`` or ``pandas`` is not installed.
     """
@@ -182,7 +201,7 @@ def evaluate_poses_posebusters(
     if needs_true and true_ligand is None:
         raise ValueError(
             f"PoseBusters mode {eff_mode!r} requires a 3D reference ligand file "
-            "(.sdf, .mol2, .pdb, or .pdbqt) via true_ligand. "
+            "(.sdf, .mol, .mol2, .pdb, or .pdbqt) via true_ligand. "
             "Use pb_mode='dock' or pb_mode='dock_fast' for SMILES inputs."
         )
 
@@ -192,9 +211,7 @@ def evaluate_poses_posebusters(
 
     from rdkit import Chem
 
-    posebusters_cls, pd_mod = _import_posebusters()
-    rec_mol = receptor_mol if receptor_mol is not None else load_receptor_mol(protein_pdb)
-    mol_true = _resolve_true_ligand(true_ligand) if needs_true else None
+    mol_true_resolved = _resolve_true_ligand(true_ligand) if needs_true else None
 
     results: list[PoseBustersResult] = [
         PoseBustersResult(pb_valid=False, pb_failed="mol_pred_loaded")
@@ -213,11 +230,19 @@ def evaluate_poses_posebusters(
     if not valid_copies:
         return results
 
+    posebusters_cls, pd_mod = _import_posebusters()
+    rec_mol = receptor_mol if receptor_mol is not None else load_receptor_mol(protein_pdb)
+
     pb = posebusters_cls(config=eff_mode, max_workers=0)
     try:
+        batch_mol_true = (
+            Chem.Mol(mol_true_resolved)
+            if isinstance(mol_true_resolved, Chem.Mol)
+            else mol_true_resolved
+        )
         df = pb.bust(
             mol_pred=valid_copies,
-            mol_true=mol_true,
+            mol_true=batch_mol_true,
             mol_cond=rec_mol,
             full_report=False,
         )
@@ -233,11 +258,17 @@ def evaluate_poses_posebusters(
             eff_mode,
             exc,
         )
-        for out_idx, mol_copy in zip(valid_indices, valid_copies, strict=True):
+        for out_idx in valid_indices:
             try:
+                fresh_mol = Chem.Mol(pose_mols[out_idx])
+                fresh_mol_true = (
+                    Chem.Mol(mol_true_resolved)
+                    if isinstance(mol_true_resolved, Chem.Mol)
+                    else mol_true_resolved
+                )
                 single_df = pb.bust(
-                    mol_pred=[mol_copy],
-                    mol_true=mol_true,
+                    mol_pred=[fresh_mol],
+                    mol_true=fresh_mol_true,
                     mol_cond=rec_mol,
                     full_report=False,
                 )

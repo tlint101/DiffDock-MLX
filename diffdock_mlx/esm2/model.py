@@ -392,7 +392,8 @@ def map_hf_esm2_weights(
             mapped.append((key_map[hf_key], arr))
             seen_hf_keys.add(hf_key)
         elif hf_key in inv_freq_map:
-            inv_freq_np = np.asarray(tensor, dtype=np.float64)
+            inv_freq_f32 = tensor if tensor.dtype == mx.float32 else tensor.astype(mx.float32)
+            inv_freq_np = np.asarray(inv_freq_f32, dtype=np.float64)
             freqs_arr = mx.array((1.0 / inv_freq_np).astype(np.float32), dtype=mx.float32)
             mapped.append((inv_freq_map[hf_key], freqs_arr))
             seen_hf_keys.add(hf_key)
@@ -472,7 +473,13 @@ class ESM2Model(nn.Module):
             mask_ratio_train = 0.15 * 0.8  # 0.12 -> scale 0.88 when unmasked
             src_lengths = mx.maximum((~padding_mask).sum(axis=-1), 1).astype(x.dtype)
             mask_ratio_observed = mask_positions.sum(axis=-1).astype(x.dtype) / src_lengths
-            scale = (1.0 - mask_ratio_train) / (1.0 - mask_ratio_observed)
+            denom = 1.0 - mask_ratio_observed
+            safe_denom = mx.where(denom > 0.0, denom, mx.array(1.0, dtype=x.dtype))
+            scale = mx.where(
+                denom > 0.0,
+                (1.0 - mask_ratio_train) / safe_denom,
+                mx.array(0.0, dtype=x.dtype),
+            )
             x = x * scale[:, None, None]
 
         if has_padding is None:
@@ -480,8 +487,11 @@ class ESM2Model(nn.Module):
 
         if has_padding:
             x = mx.where(padding_mask[..., None], mx.array(0.0, dtype=x.dtype), x)
+            # Avoid all-(-inf) SDPA softmax rows (which produce NaN) when a row is 100% <pad>.
+            all_padded = mx.all(padding_mask, axis=-1)
+            effective_key_pad = padding_mask & (~all_padded[:, None])
             attn_mask: mx.array | None = mx.where(
-                padding_mask[:, None, None, :],
+                effective_key_pad[:, None, None, :],
                 mx.array(-float("inf"), dtype=x.dtype),
                 mx.array(0.0, dtype=x.dtype),
             )
@@ -512,7 +522,8 @@ class ESM2Model(nn.Module):
         token_ids = tok.encode(sequence, add_special_tokens=True)
         residue_len = len(token_ids) - 2
         tokens = mx.array([token_ids], dtype=mx.int32)
-        hidden = self(tokens, has_padding=False)
+        has_padding = bool(mx.any(tokens == self._config.pad_token_id).item())
+        hidden = self(tokens, has_padding=has_padding)
         return hidden[0, 1 : residue_len + 1]
 
     def embed_chains(
@@ -568,7 +579,9 @@ class ESM2Model(nn.Module):
             batch_indices = [idx for idx, _ in batch]
             batch_seqs = [seq for _, seq in batch]
             tokens, res_lengths = tok.batch_encode(batch_seqs)
-            has_padding = min(res_lengths) != max(res_lengths)
+            has_padding = min(res_lengths) != max(res_lengths) or bool(
+                mx.any(tokens == self._config.pad_token_id).item()
+            )
             hidden = self(tokens, has_padding=has_padding)
             mx.eval(hidden)
             hidden_np = np.asarray(hidden, dtype=np.float32)

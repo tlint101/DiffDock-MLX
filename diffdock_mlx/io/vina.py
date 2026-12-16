@@ -306,7 +306,7 @@ def score_poses_vinametal(
         meeko_mod,
     ) = _import_vina_metal()
 
-    rec_path = Path(protein_pdb)
+    rec_path = Path(protein_pdb).expanduser()
     center = np.asarray(original_center, dtype=np.float64).reshape(1, 3)
     template_mol = copy.deepcopy(rdkit_mol)
     if remove_hs:

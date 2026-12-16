@@ -106,20 +106,22 @@ def validate_complex_name(name: str) -> str:
 
     :param name: Candidate molecule or complex identifier.
     :return: The validated identifier string.
-    :raises ValueError: If ``name`` is empty, absolute, or contains path separators or null bytes.
+    :raises ValueError: If ``name`` is empty, has leading/trailing whitespace, contains control
+        characters or path separators, is ``.``/``..``, or is absolute.
     """
     if (
         not isinstance(name, str)
         or not name.strip()
-        or name in (".", "..")
+        or name != name.strip()
+        or name.strip() in (".", "..")
+        or any(ord(c) < 32 or ord(c) == 127 for c in name)
         or "/" in name
         or "\\" in name
-        or "\x00" in name
         or Path(name).is_absolute()
     ):
         raise ValueError(
             f"Invalid complex_name {name!r}: must be a single safe name "
-            "without path separators or traversal."
+            "without leading/trailing whitespace, control characters, path separators, or traversal."
         )
     return name
 
@@ -359,7 +361,7 @@ def load_batch_csv(
         unsafe, a row supplies ``protein_sequence`` without ``protein_path``, or per-row
         ``pocket_center_{x,y,z}`` values are incomplete or non-finite.
     """
-    path = Path(csv_path)
+    path = Path(csv_path).expanduser()
     if not path.is_file():
         raise FileNotFoundError(f"Batch CSV not found: {path}")
 
@@ -623,7 +625,36 @@ def write_poses_sdf(
     if not order:
         return []
 
-    out_path = Path(sdf_path)
+    out_path = Path(sdf_path).expanduser()
+    prepared_mols: list[Chem.Mol] = []
+    results: list[PoseResult] = []
+    for rank_idx, pose_idx in enumerate(order):
+        rank = rank_idx + 1
+        conf_val = float(scores[pose_idx]) if scores is not None else None
+        vs = vina_scores[pose_idx] if vina_scores is not None else None
+        pbr = pb_results[pose_idx] if pb_results is not None else None
+        props = _build_pose_properties(mol_name, rank, conf_val, vs, pbr)
+        mol_copy = _build_mol_with_coords(
+            template_mol,
+            uncentered[pose_idx],
+            target_label=str(out_path),
+            title=f"{mol_name}_rank{rank}",
+            properties=props,
+        )
+        prepared_mols.append(mol_copy)
+        results.append(
+            PoseResult(
+                rank=rank,
+                confidence=conf_val,
+                vina_affinity=float(vs.affinity) if vs is not None else None,
+                vina_inter=float(vs.inter) if vs is not None else None,
+                vina_intra=float(vs.intra) if vs is not None else None,
+                sdf_path=out_path,
+                pb_valid=bool(pbr.pb_valid) if pbr is not None else None,
+                pb_failed=str(pbr.pb_failed) if pbr is not None else None,
+            )
+        )
+
     owns_writer = writer is None
     if owns_writer:
         out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -631,34 +662,9 @@ def write_poses_sdf(
     else:
         active_writer = writer
 
-    results: list[PoseResult] = []
     try:
-        for rank_idx, pose_idx in enumerate(order):
-            rank = rank_idx + 1
-            conf_val = float(scores[pose_idx]) if scores is not None else None
-            vs = vina_scores[pose_idx] if vina_scores is not None else None
-            pbr = pb_results[pose_idx] if pb_results is not None else None
-            props = _build_pose_properties(mol_name, rank, conf_val, vs, pbr)
-            mol_copy = _build_mol_with_coords(
-                template_mol,
-                uncentered[pose_idx],
-                target_label=str(out_path),
-                title=f"{mol_name}_rank{rank}",
-                properties=props,
-            )
+        for mol_copy in prepared_mols:
             active_writer.write(mol_copy)
-            results.append(
-                PoseResult(
-                    rank=rank,
-                    confidence=conf_val,
-                    vina_affinity=float(vs.affinity) if vs is not None else None,
-                    vina_inter=float(vs.inter) if vs is not None else None,
-                    vina_intra=float(vs.intra) if vs is not None else None,
-                    sdf_path=out_path,
-                    pb_valid=bool(pbr.pb_valid) if pbr is not None else None,
-                    pb_failed=str(pbr.pb_failed) if pbr is not None else None,
-                )
-            )
     finally:
         if owns_writer:
             active_writer.close()
@@ -667,15 +673,53 @@ def write_poses_sdf(
 
 
 class BatchResultsCSVWriter:
-    """Incremental stdlib ``csv.DictWriter`` context manager for batch docking results."""
+    """
+    Incremental stdlib ``csv.DictWriter`` context manager for batch docking results.
+
+    Preserves all user input columns in input order followed by canonical lowercase
+    :data:`RESULTS_SCORE_COLUMNS`. Any user input column whose stripped lowercased name
+    collides with a reserved output column is disambiguated as ``input_<col>`` (appending
+    ``_1``, ``_2``, ... if ``input_<col>`` also collides case-insensitively) so user data
+    is preserved verbatim and downstream tools such as :func:`pose_filter` always read the
+    canonical output columns.
+    """
 
     def __init__(self, csv_path: Path | str, input_columns: Sequence[str]) -> None:
-        self.csv_path = Path(csv_path)
+        """
+        Initialize the batch CSV writer and resolve output fieldnames.
+
+        :param csv_path: Destination ``results.csv`` path (supports ``~`` expansion).
+        :param input_columns: Sequence of original input column names in input order.
+        """
+        self.csv_path = Path(csv_path).expanduser()
         self.input_columns = list(input_columns)
-        self.fieldnames = [
-            *self.input_columns,
-            *[col for col in RESULTS_SCORE_COLUMNS if col not in self.input_columns],
-        ]
+
+        reserved_lower: frozenset[str] = frozenset(c.strip().lower() for c in RESULTS_SCORE_COLUMNS)
+        used_lower: set[str] = set(reserved_lower)
+        for col in self.input_columns:
+            low = col.strip().lower()
+            if low not in reserved_lower:
+                used_lower.add(low)
+
+        self._input_col_map: list[tuple[str, str]] = []
+        output_input_cols: list[str] = []
+        for col in self.input_columns:
+            low = col.strip().lower()
+            if low in reserved_lower:
+                base_name = f"input_{col.strip()}"
+                candidate = base_name
+                suffix = 1
+                while candidate.strip().lower() in used_lower:
+                    candidate = f"{base_name}_{suffix}"
+                    suffix += 1
+                used_lower.add(candidate.strip().lower())
+                out_col = candidate
+            else:
+                out_col = col
+            self._input_col_map.append((col, out_col))
+            output_input_cols.append(out_col)
+
+        self.fieldnames = [*output_input_cols, *RESULTS_SCORE_COLUMNS]
         self._fh: IO[str] | None = None
         self._writer: csv.DictWriter[str] | None = None
 
@@ -715,7 +759,7 @@ class BatchResultsCSVWriter:
     ) -> None:
         """Append one CSV row per ``PoseResult`` and flush immediately."""
         fh, writer = self._require_open()
-        base = {col: str(row_data.get(col, "")) for col in self.input_columns}
+        base = {out_col: str(row_data.get(src_col, "")) for src_col, out_col in self._input_col_map}
         for res in pose_results:
             out_row = dict(base)
             out_row.update(
@@ -744,7 +788,9 @@ class BatchResultsCSVWriter:
     def write_status_row(self, row_data: Mapping[str, str], status: str) -> None:
         """Append a single status row with blank score/validation columns and flush immediately."""
         fh, writer = self._require_open()
-        out_row = {col: str(row_data.get(col, "")) for col in self.input_columns}
+        out_row = {
+            out_col: str(row_data.get(src_col, "")) for src_col, out_col in self._input_col_map
+        }
         out_row.update(
             {
                 "pose_rank": "",
@@ -883,11 +929,11 @@ def _pose_filter_detailed(
             raise ValueError(f"top_k must be a positive integer, got {top_k!r}")
         top_k_int = int(top_k)
 
-    src = Path(sdf_path)
+    src = Path(sdf_path).expanduser()
     if not src.exists():
         raise FileNotFoundError(f"SDF path not found: {src}")
     if src.is_dir():
-        out_sdf_resolved = Path(out_sdf).resolve() if out_sdf is not None else None
+        out_sdf_resolved = Path(out_sdf).expanduser().resolve() if out_sdf is not None else None
         sdf_files = sorted(
             p
             for p in src.iterdir()
@@ -905,7 +951,7 @@ def _pose_filter_detailed(
     in_name_col: str | None = None
     in_rank_col: str | None = None
     if in_csv is not None:
-        in_csv_path = Path(in_csv)
+        in_csv_path = Path(in_csv).expanduser()
         if not in_csv_path.is_file():
             raise FileNotFoundError(f"Input CSV not found: {in_csv_path}")
         with in_csv_path.open("r", encoding="utf-8-sig", newline="") as fh:
@@ -992,7 +1038,7 @@ def _pose_filter_detailed(
             )
 
     if out_sdf is not None:
-        out_sdf_path = Path(out_sdf)
+        out_sdf_path = Path(out_sdf).expanduser()
         out_sdf_path.parent.mkdir(parents=True, exist_ok=True)
         if not kept_mols:
             out_sdf_path.write_bytes(b"")
@@ -1014,8 +1060,9 @@ def _pose_filter_detailed(
             if row_name and row_rank is not None and (row_name, row_rank) in kept_keys:
                 filtered_in_rows.append(row)
 
+        out_csv_path: Path | None = None
         if out_csv is not None:
-            out_csv_path = Path(out_csv)
+            out_csv_path = Path(out_csv).expanduser()
             out_csv_path.parent.mkdir(parents=True, exist_ok=True)
             with out_csv_path.open("w", encoding="utf-8", newline="") as fh:
                 csv_writer = csv.DictWriter(
@@ -1033,8 +1080,8 @@ def _pose_filter_detailed(
             except ImportError:
                 result = filtered_in_rows
             else:
-                if out_csv is not None:
-                    result = pd.read_csv(Path(out_csv))
+                if out_csv_path is not None:
+                    result = pd.read_csv(out_csv_path)
                 else:
                     buf = io.StringIO()
                     buf_writer = csv.DictWriter(
@@ -1049,7 +1096,7 @@ def _pose_filter_detailed(
         return result, len(kept_mols), total_poses, len(kept_per_mol)
 
     if out_csv is not None:
-        out_csv_path = Path(out_csv)
+        out_csv_path = Path(out_csv).expanduser()
         out_csv_path.parent.mkdir(parents=True, exist_ok=True)
         with out_csv_path.open("w", encoding="utf-8", newline="") as fh:
             csv_writer = csv.DictWriter(

@@ -31,8 +31,12 @@ if TYPE_CHECKING:
     import mlx.core as mx
 
 from diffdock_mlx.diffusion.so3 import (
+    _CORRUPT_CACHE_ERRORS,
+    _INITIAL_DEFAULT_TABLES_CACHE_DIR,
     DEFAULT_TABLES_CACHE_DIR,
     _atomic_write,
+    _is_file_safe,
+    _resolve_tables_cache_dir,
     apply_so3_rotation,
     axis_angle_to_matrix,
 )
@@ -70,8 +74,32 @@ ScoreNormOverride = (
 )
 
 
+def _resolve_cache_dir(cache_dir: Path | str | None = None) -> Path:
+    """
+    Resolve the effective lookup-table cache directory for torus tables.
+
+    :param cache_dir: Explicit cache directory override, or ``None`` for default.
+    :return: Expanded cache directory ``Path``.
+    """
+    if cache_dir is not None:
+        return Path(cache_dir).expanduser()
+    if DEFAULT_TABLES_CACHE_DIR != _INITIAL_DEFAULT_TABLES_CACHE_DIR:
+        return Path(DEFAULT_TABLES_CACHE_DIR).expanduser()
+    return _resolve_tables_cache_dir(None)
+
+
 def _sigma_to_index(sigma: float | np.ndarray) -> np.ndarray | int:
-    sig_arr = np.maximum(np.asarray(sigma, dtype=np.float64), SIGMA_MIN * np.pi)
+    """
+    Map finite noise scale(s) ``sigma`` to clamped table index/indices in ``[0, SIGMA_N]``.
+
+    :param sigma: Scalar or array of finite wrapped-normal noise scales.
+    :return: Clamped integer index (scalar input) or ``int64`` index array.
+    :raises ValueError: If ``sigma`` contains ``NaN`` or ``±Inf``.
+    """
+    raw = np.asarray(sigma, dtype=np.float64)
+    if not np.isfinite(raw).all():
+        raise ValueError("sigma must be finite (got NaN or Inf)")
+    sig_arr = np.maximum(raw, SIGMA_MIN * np.pi)
     log_sig = np.log(sig_arr / np.pi)
     idx = (
         (log_sig - np.log(SIGMA_MIN))
@@ -213,12 +241,12 @@ def _compute_torus_tables() -> TorusTables:
     )
 
 
-def _save_npy_atomic(path: Path, arr: np.ndarray) -> None:
-    _atomic_write(path, lambda tmp: np.save(tmp, arr), suffix=".npy")
+def _save_npy_atomic(path: Path, arr: np.ndarray) -> bool:
+    return _atomic_write(path, lambda tmp: np.save(tmp, arr), suffix=".npy")
 
 
-def _save_tables_atomic(path: Path, tables: TorusTables) -> None:
-    _atomic_write(
+def _save_tables_atomic(path: Path, tables: TorusTables) -> bool:
+    return _atomic_write(
         path,
         lambda tmp: np.savez(
             tmp,
@@ -231,10 +259,10 @@ def _save_tables_atomic(path: Path, tables: TorusTables) -> None:
 
 
 def _load_tables_from_disk(path: Path) -> TorusTables | None:
-    if not path.is_file():
+    if not _is_file_safe(path):
         return None
     try:
-        with np.load(path) as data:
+        with np.load(path, allow_pickle=False) as data:
             p_tab = np.asarray(data["p_table"], dtype=np.float64)
             s_tab = np.asarray(data["score_table"], dtype=np.float64)
             sn_tab = np.asarray(data["score_norm_table"], dtype=np.float64)
@@ -245,13 +273,18 @@ def _load_tables_from_disk(path: Path) -> TorusTables | None:
         ):
             return None
         return TorusTables(p_table=p_tab, score_table=s_tab, score_norm_table=sn_tab)
-    except (OSError, ValueError, KeyError):
+    except _CORRUPT_CACHE_ERRORS:
         return None
 
 
 def _load_score_norm_table(cache_dir: Path | str | None = None) -> np.ndarray:
-    """Fast-path 40 KB loader for ``score_norm_table`` (avoids 400 MB grid during inference)."""
-    root = Path(cache_dir).expanduser() if cache_dir is not None else DEFAULT_TABLES_CACHE_DIR
+    """
+    Fast-path 40 KB loader for ``score_norm_table`` (avoids 400 MB grid during inference).
+
+    :param cache_dir: Optional lookup-table cache directory override.
+    :return: Contiguous float64 ``score_norm_table`` array of shape ``(SIGMA_N + 1,)``.
+    """
+    root = _resolve_cache_dir(cache_dir)
     sn_path = root / _TORUS_SCORE_NORM_FILENAME
     if sn_path in _CACHED_SCORE_NORMS:
         return _CACHED_SCORE_NORMS[sn_path]
@@ -262,24 +295,31 @@ def _load_score_norm_table(cache_dir: Path | str | None = None) -> np.ndarray:
         _CACHED_SCORE_NORMS[sn_path] = arr
         return arr
 
-    if sn_path.is_file():
+    if _is_file_safe(sn_path):
         try:
-            arr = np.asarray(np.load(sn_path), dtype=np.float64)
-            if arr.shape == (SIGMA_N + 1,):
-                _CACHED_SCORE_NORMS[sn_path] = arr
-                return arr
-        except (OSError, ValueError):
+            loaded = np.load(sn_path, allow_pickle=False)
+            if not isinstance(loaded, np.ndarray):
+                if hasattr(loaded, "close"):
+                    loaded.close()
+            else:
+                arr = np.asarray(loaded, dtype=np.float64)
+                if arr.ndim == 1 and arr.shape == (SIGMA_N + 1,):
+                    arr = np.ascontiguousarray(arr, dtype=np.float64)
+                    _CACHED_SCORE_NORMS[sn_path] = arr
+                    return arr
+        except _CORRUPT_CACHE_ERRORS:
             pass
 
-    if full_path.is_file():
+    if _is_file_safe(full_path):
         try:
-            with np.load(full_path) as data:
-                arr = np.asarray(data["score_norm_table"], dtype=np.float64)
-            if arr.shape == (SIGMA_N + 1,):
+            with np.load(full_path, allow_pickle=False) as data:
+                arr_npz = np.asarray(data["score_norm_table"], dtype=np.float64)
+            if arr_npz.ndim == 1 and arr_npz.shape == (SIGMA_N + 1,):
+                arr = np.ascontiguousarray(arr_npz, dtype=np.float64)
                 _save_npy_atomic(sn_path, arr)
                 _CACHED_SCORE_NORMS[sn_path] = arr
                 return arr
-        except (OSError, ValueError, KeyError):
+        except _CORRUPT_CACHE_ERRORS:
             pass
 
     _, _, arr = _compute_torus_chunks(store_full_tables=False)
@@ -289,19 +329,27 @@ def _load_score_norm_table(cache_dir: Path | str | None = None) -> np.ndarray:
 
 
 def get_torus_tables(cache_dir: Path | str | None = None) -> TorusTables:
-    """Load (or compute and atomically cache) full float64 wrapped-normal torus tables."""
-    root = Path(cache_dir).expanduser() if cache_dir is not None else DEFAULT_TABLES_CACHE_DIR
+    """
+    Load (or compute and atomically cache) full float64 wrapped-normal torus tables.
+
+    :param cache_dir: Optional directory for cached ``.npz``/``.npy`` tables; defaults to
+        ``$XDG_CACHE_HOME/diffdock-mlx/tables/`` or ``~/.cache/diffdock-mlx/tables/``.
+    :return: Precomputed :class:`TorusTables` instance.
+    """
+    root = _resolve_cache_dir(cache_dir)
     cache_path = root / _TORUS_CACHE_FILENAME
     if cache_path in _CACHED_TABLES:
         return _CACHED_TABLES[cache_path]
 
+    recomputed = False
     tables = _load_tables_from_disk(cache_path)
     if tables is None:
         tables = _compute_torus_tables()
         _save_tables_atomic(cache_path, tables)
+        recomputed = True
 
     sn_path = root / _TORUS_SCORE_NORM_FILENAME
-    if not sn_path.is_file():
+    if recomputed or not _is_file_safe(sn_path):
         _save_npy_atomic(sn_path, tables.score_norm_table)
 
     _CACHED_TABLES[cache_path] = tables
@@ -310,7 +358,17 @@ def get_torus_tables(cache_dir: Path | str | None = None) -> TorusTables:
 
 
 def _x_to_index(x_wrapped: np.ndarray) -> np.ndarray:
-    abs_x = np.maximum(np.abs(x_wrapped), X_MIN * np.pi)
+    """
+    Map finite wrapped angle(s) in ``[-pi, pi]`` to clamped table index/indices in ``[0, X_N]``.
+
+    :param x_wrapped: Finite wrapped angle array in radians.
+    :return: Clamped ``int64`` index array.
+    :raises ValueError: If ``x_wrapped`` contains ``NaN`` or ``±Inf``.
+    """
+    raw = np.asarray(x_wrapped, dtype=np.float64)
+    if not np.isfinite(raw).all():
+        raise ValueError("x must be finite (got NaN or Inf)")
+    abs_x = np.maximum(np.abs(raw), X_MIN * np.pi)
     log_x = np.log(abs_x / np.pi)
     idx = (log_x - np.log(X_MIN)) / (0.0 - np.log(X_MIN)) * X_N
     return np.round(np.clip(idx, 0.0, float(X_N))).astype(np.int64)
@@ -322,11 +380,22 @@ def p(
     *,
     cache_dir: Path | str | None = None,
 ) -> np.ndarray:
-    """Look up unnormalized wrapped-normal density ``p(x, sigma)``."""
-    tables = get_torus_tables(cache_dir=cache_dir)
-    x_arr = (np.asarray(x, dtype=np.float64) + np.pi) % (2.0 * np.pi) - np.pi
-    x_idx = _x_to_index(x_arr)
+    """
+    Look up unnormalized wrapped-normal density ``p(x, sigma)``.
+
+    :param x: Finite angle(s) in radians.
+    :param sigma: Finite noise scale(s).
+    :param cache_dir: Optional lookup-table cache directory.
+    :return: Density value(s) as float64 NumPy array.
+    :raises ValueError: If ``x`` or ``sigma`` contains ``NaN`` or ``±Inf``.
+    """
+    raw_x = np.asarray(x, dtype=np.float64)
+    if not np.isfinite(raw_x).all():
+        raise ValueError("x must be finite (got NaN or Inf)")
     s_idx = _sigma_to_index(sigma)
+    x_arr = (raw_x + np.pi) % (2.0 * np.pi) - np.pi
+    x_idx = _x_to_index(x_arr)
+    tables = get_torus_tables(cache_dir=cache_dir)
     return np.asarray(tables.p_table[s_idx, x_idx], dtype=np.float64)
 
 
@@ -336,12 +405,23 @@ def score(
     *,
     cache_dir: Path | str | None = None,
 ) -> np.ndarray:
-    """Look up wrapped-normal score ``d/dx log p(x, sigma)``."""
-    tables = get_torus_tables(cache_dir=cache_dir)
-    x_arr = (np.asarray(x, dtype=np.float64) + np.pi) % (2.0 * np.pi) - np.pi
+    """
+    Look up wrapped-normal score ``d/dx log p(x, sigma)``.
+
+    :param x: Finite angle(s) in radians.
+    :param sigma: Finite noise scale(s).
+    :param cache_dir: Optional lookup-table cache directory.
+    :return: Score value(s) as float64 NumPy array.
+    :raises ValueError: If ``x`` or ``sigma`` contains ``NaN`` or ``±Inf``.
+    """
+    raw_x = np.asarray(x, dtype=np.float64)
+    if not np.isfinite(raw_x).all():
+        raise ValueError("x must be finite (got NaN or Inf)")
+    s_idx = _sigma_to_index(sigma)
+    x_arr = (raw_x + np.pi) % (2.0 * np.pi) - np.pi
     sign = np.sign(x_arr)
     x_idx = _x_to_index(x_arr)
-    s_idx = _sigma_to_index(sigma)
+    tables = get_torus_tables(cache_dir=cache_dir)
     return np.asarray(-sign * tables.score_table[s_idx, x_idx], dtype=np.float64)
 
 
@@ -399,17 +479,26 @@ def modify_conformer_torsion_angles(
     mask_rotate: np.ndarray,
     torsion_updates: np.ndarray,
 ) -> np.ndarray:
-    """Apply sequential Rodrigues torsion updates on mobile subgraphs ``mask_rotate``.
+    """
+    Apply sequential Rodrigues torsion updates on mobile subgraphs ``mask_rotate``.
 
     Matches ``.ref/DiffDock/utils/torsion.py:48-72`` verbatim (inwards convention:
     axis vector ``pos[u] - pos[v]``, rotating atoms where ``mask_rotate[idx]`` is True
     around pivot ``pos[v]``). Cleanly returns a copy of ``pos`` when ``num_rot_bonds == 0``.
+
+    :param pos: Atom coordinates of shape ``(N, 3)``.
+    :param rotatable_edges: Rotatable bond atom-index pairs of shape ``(K, 2)``.
+    :param mask_rotate: Boolean mobile-subgraph masks of shape ``(K, N)``.
+    :param torsion_updates: Torsion angle deltas in radians of shape ``(K,)``.
+    :return: Updated coordinates of shape ``(N, 3)`` as ``float32``.
+    :raises ValueError: If ``rotatable_edges``, ``mask_rotate``, or ``torsion_updates``
+        shapes are incompatible, or if ``mask_rotate`` orientation is invalid.
     """
     coords = np.array(pos, dtype=np.float64, copy=True)
     edges = np.asarray(rotatable_edges, dtype=np.int64)
     updates = np.asarray(torsion_updates, dtype=np.float64).reshape(-1)
 
-    if edges.size == 0 or updates.size == 0:
+    if edges.size == 0:
         return coords.astype(np.float32)
 
     if edges.ndim != 2 or edges.shape[1] != 2:

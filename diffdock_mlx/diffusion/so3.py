@@ -9,6 +9,8 @@ while caching precomputed lookup tables cleanly under
 
 from __future__ import annotations
 
+import contextlib
+import logging
 import os
 import sys
 import tempfile
@@ -22,6 +24,8 @@ import numpy as np
 
 if TYPE_CHECKING:
     import mlx.core as mx
+
+logger = logging.getLogger(__name__)
 
 MIN_EPS: float = 0.0005
 MAX_EPS: float = 4.0
@@ -38,11 +42,81 @@ POCKET_L_EXPANSION: int = 2000
 
 VALID_SO3_TABLES: tuple[str, ...] = ("diffdock_l", "pocket")
 
-DEFAULT_TABLES_CACHE_DIR = Path.home() / ".cache" / "diffdock-mlx" / "tables"
+_CORRUPT_CACHE_ERRORS: tuple[type[BaseException], ...] = (
+    OSError,
+    ValueError,
+    KeyError,
+    TypeError,
+    EOFError,
+    zipfile.BadZipFile,
+)
+
+
+def _is_file_safe(path: Path) -> bool:
+    """
+    Return whether ``path`` is a readable regular file, treating ``OSError`` as ``False``.
+
+    :param path: Filesystem path to inspect.
+    :return: ``True`` if ``path`` exists and is a regular file, ``False`` otherwise.
+    """
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
+def _resolve_default_tables_cache_dir() -> Path:
+    """
+    Resolve the default lookup-table cache directory safely across environments.
+
+    Honors ``XDG_CACHE_HOME`` when set to an absolute path (expanding ``~``);
+    otherwise uses ``Path.home() / ".cache"``, falling back to
+    ``tempfile.gettempdir()`` when ``HOME`` is empty or user home resolution
+    raises ``RuntimeError`` (e.g. minimal containers/HPC environments).
+
+    :return: Resolved default tables cache directory ``Path``.
+    """
+    xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
+    if xdg:
+        try:
+            xdg_path = Path(xdg).expanduser()
+        except RuntimeError:
+            xdg_path = None
+        if xdg_path is not None and xdg_path.is_absolute():
+            return xdg_path / "diffdock-mlx" / "tables"
+
+    home_env = os.environ.get("HOME")
+    if home_env is not None and not home_env.strip():
+        return Path(tempfile.gettempdir()) / "diffdock-mlx" / "tables"
+
+    try:
+        home = Path.home()
+    except RuntimeError:
+        return Path(tempfile.gettempdir()) / "diffdock-mlx" / "tables"
+    return home / ".cache" / "diffdock-mlx" / "tables"
+
+
+_INITIAL_DEFAULT_TABLES_CACHE_DIR: Path = _resolve_default_tables_cache_dir()
+DEFAULT_TABLES_CACHE_DIR: Path = _INITIAL_DEFAULT_TABLES_CACHE_DIR
 _SO3_CACHE_FILENAME = "so3_tables_v1.npz"
 _SO3_SCORE_NORM_FILENAME = "so3_exp_score_norm_v1.npy"
 _POCKET_SO3_CACHE_FILENAME = "pocket_so3_tables_v1.npz"
 _POCKET_SO3_SCORE_NORM_FILENAME = "pocket_so3_exp_score_norm_v1.npy"
+
+
+def _resolve_tables_cache_dir(cache_dir: Path | str | None = None) -> Path:
+    """
+    Resolve the effective lookup-table cache directory for a call.
+
+    :param cache_dir: Explicit cache directory override, or ``None`` to resolve
+        from :data:`DEFAULT_TABLES_CACHE_DIR` / ``XDG_CACHE_HOME`` / ``HOME``.
+    :return: Expanded cache directory ``Path``.
+    """
+    if cache_dir is not None:
+        return Path(cache_dir).expanduser()
+    if DEFAULT_TABLES_CACHE_DIR != _INITIAL_DEFAULT_TABLES_CACHE_DIR:
+        return Path(DEFAULT_TABLES_CACHE_DIR).expanduser()
+    return _resolve_default_tables_cache_dir()
 
 
 @dataclass(frozen=True)
@@ -169,32 +243,58 @@ def _compute_so3_tables(spec: _SO3TableSpec = _DIFFDOCK_L_SPEC) -> SO3Tables:
     )
 
 
-def _atomic_write(path: Path, writer: Callable[[str], None], *, suffix: str) -> None:
-    """Write ``path`` atomically via a same-directory temp file and ``os.replace``."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(
-        dir=str(path.parent),
-        prefix=f".{path.stem}.",
-        suffix=suffix,
-    )
-    os.close(fd)
+def _atomic_write(path: Path, writer: Callable[[str], None], *, suffix: str) -> bool:
+    """
+    Write ``path`` atomically via a same-directory temp file and ``os.replace``.
+
+    Degrades gracefully on read-only or unwritable cache directories (``OSError``),
+    logging a warning and returning ``False`` so callers continue in memory.
+
+    :param path: Destination cache file path.
+    :param writer: Callable accepting a temporary filename and writing the payload.
+    :param suffix: File extension suffix for the temporary file.
+    :return: ``True`` on successful atomic write, ``False`` if skipped due to ``OSError``.
+    """
+    tmp_name: str | None = None
     try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(path.parent),
+            prefix=f".{path.stem}.",
+            suffix=suffix,
+        )
+        os.close(fd)
         writer(tmp_name)
         os.replace(tmp_name, path)
+        return True
+    except OSError as exc:
+        if tmp_name is not None:
+            with contextlib.suppress(OSError):
+                if os.path.exists(tmp_name):
+                    os.unlink(tmp_name)
+        logger.warning(
+            "Unable to write lookup-table cache %s (%s); continuing with in-memory table.",
+            path,
+            exc,
+        )
+        return False
     except Exception:
-        if os.path.exists(tmp_name):
-            os.unlink(tmp_name)
+        if tmp_name is not None:
+            with contextlib.suppress(OSError):
+                if os.path.exists(tmp_name):
+                    os.unlink(tmp_name)
         raise
 
 
-def _save_exp_score_norm_atomic(path: Path, arr: np.ndarray) -> None:
+def _save_exp_score_norm_atomic(path: Path, arr: np.ndarray) -> bool:
     """
     Atomically write a 1-D float64 ``exp_score_norms`` array to ``path``.
 
     :param path: Destination ``.npy`` file path.
     :param arr: 1-D array of expected score norms.
+    :return: ``True`` if written to disk, ``False`` if skipped on ``OSError``.
     """
-    _atomic_write(
+    return _atomic_write(
         path,
         lambda tmp: np.save(tmp, np.ascontiguousarray(arr, dtype=np.float64)),
         suffix=".npy",
@@ -211,7 +311,7 @@ def _load_exp_score_norm_from_disk(
     :param spec: Grid specification used to validate the loaded shape.
     :return: Contiguous float64 array of shape ``(spec.n_eps,)`` or ``None``.
     """
-    if not path.is_file():
+    if not _is_file_safe(path):
         return None
     try:
         loaded = np.load(path, allow_pickle=False)
@@ -223,7 +323,7 @@ def _load_exp_score_norm_from_disk(
         if arr.ndim != 1 or arr.shape != (spec.n_eps,):
             return None
         return np.ascontiguousarray(arr, dtype=np.float64)
-    except (OSError, ValueError, zipfile.BadZipFile):
+    except _CORRUPT_CACHE_ERRORS:
         return None
 
 
@@ -239,13 +339,13 @@ def _get_exp_score_norms(
     in :data:`_CACHED_TABLES` during inference.
 
     :param cache_dir: Optional directory for cached lookup tables; defaults to
-        ``~/.cache/diffdock-mlx/tables/``.
+        ``$XDG_CACHE_HOME/diffdock-mlx/tables/`` or ``~/.cache/diffdock-mlx/tables/``.
     :param table: Table variant (``"diffdock_l"`` or ``"pocket"``).
     :return: Contiguous float64 ``exp_score_norms`` array of shape ``(spec.n_eps,)``.
     :raises ValueError: If ``table`` is not supported.
     """
     spec = _resolve_table_spec(table)
-    root = Path(cache_dir).expanduser() if cache_dir is not None else DEFAULT_TABLES_CACHE_DIR
+    root = _resolve_tables_cache_dir(cache_dir)
     sn_path = root / spec.score_norm_cache_filename
     if sn_path in _CACHED_EXP_SCORE_NORMS:
         return _CACHED_EXP_SCORE_NORMS[sn_path]
@@ -261,16 +361,16 @@ def _get_exp_score_norms(
         _CACHED_EXP_SCORE_NORMS[sn_path] = arr
         return arr
 
-    if tables_path.is_file():
+    if _is_file_safe(tables_path):
         try:
-            with np.load(tables_path) as data:
+            with np.load(tables_path, allow_pickle=False) as data:
                 arr_npz = np.asarray(data["exp_score_norms"], dtype=np.float64)
             if arr_npz.ndim == 1 and arr_npz.shape == (spec.n_eps,):
                 arr = np.ascontiguousarray(arr_npz, dtype=np.float64)
                 _save_exp_score_norm_atomic(sn_path, arr)
                 _CACHED_EXP_SCORE_NORMS[sn_path] = arr
                 return arr
-        except (OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile):
+        except _CORRUPT_CACHE_ERRORS:
             pass
 
     tables = _compute_so3_tables(spec=spec)
@@ -280,8 +380,8 @@ def _get_exp_score_norms(
     return tables.exp_score_norms
 
 
-def _save_tables_atomic(path: Path, tables: SO3Tables) -> None:
-    _atomic_write(
+def _save_tables_atomic(path: Path, tables: SO3Tables) -> bool:
+    return _atomic_write(
         path,
         lambda tmp: np.savez(
             tmp,
@@ -297,10 +397,10 @@ def _save_tables_atomic(path: Path, tables: SO3Tables) -> None:
 def _load_tables_from_disk(
     path: Path, spec: _SO3TableSpec = _DIFFDOCK_L_SPEC
 ) -> SO3Tables | None:
-    if not path.is_file():
+    if not _is_file_safe(path):
         return None
     try:
-        with np.load(path) as data:
+        with np.load(path, allow_pickle=False) as data:
             omegas = np.asarray(data["omegas_array"], dtype=np.float64)
             cdf = np.asarray(data["cdf_vals"], dtype=np.float64)
             sn = np.asarray(data["score_norms"], dtype=np.float64)
@@ -318,7 +418,7 @@ def _load_tables_from_disk(
             score_norms=sn,
             exp_score_norms=esn,
         )
-    except (OSError, ValueError, KeyError):
+    except _CORRUPT_CACHE_ERRORS:
         return None
 
 
@@ -330,25 +430,35 @@ def get_so3_tables(
     """
     Load (or compute and atomically cache) IGSO(3) lookup tables.
 
-    :param cache_dir: Optional directory for cached ``.npz`` tables; defaults to
-        ``~/.cache/diffdock-mlx/tables/``.
+    Also populates the lightweight ``.npy`` ``exp_score_norms`` fast cache so
+    subsequent :func:`score_norm` calls do not need to open the full ``.npz`` archive.
+
+    :param cache_dir: Optional directory for cached ``.npz``/``.npy`` tables; defaults to
+        ``$XDG_CACHE_HOME/diffdock-mlx/tables/`` or ``~/.cache/diffdock-mlx/tables/``.
     :param table: Table variant — ``"diffdock_l"`` (default blind DiffDock-L v1.1.3)
         or ``"pocket"`` (DiffDock-Pocket / RLDiff).
     :return: Precomputed :class:`SO3Tables` instance.
     :raises ValueError: If ``table`` is not supported.
     """
     spec = _resolve_table_spec(table)
-    root = Path(cache_dir).expanduser() if cache_dir is not None else DEFAULT_TABLES_CACHE_DIR
+    root = _resolve_tables_cache_dir(cache_dir)
     cache_path = root / spec.cache_filename
     if cache_path in _CACHED_TABLES:
         return _CACHED_TABLES[cache_path]
 
+    recomputed = False
     tables = _load_tables_from_disk(cache_path, spec=spec)
     if tables is None:
         tables = _compute_so3_tables(spec=spec)
         _save_tables_atomic(cache_path, tables)
+        recomputed = True
+
+    sn_path = root / spec.score_norm_cache_filename
+    if recomputed or not _is_file_safe(sn_path):
+        _save_exp_score_norm_atomic(sn_path, tables.exp_score_norms)
 
     _CACHED_TABLES[cache_path] = tables
+    _CACHED_EXP_SCORE_NORMS[sn_path] = tables.exp_score_norms
     return tables
 
 
@@ -367,7 +477,18 @@ def get_pocket_so3_tables(cache_dir: Path | str | None = None) -> SO3Tables:
 def _eps_to_index(
     eps: float | np.ndarray, *, spec: _SO3TableSpec = _DIFFDOCK_L_SPEC
 ) -> np.ndarray | int:
-    eps_arr = np.maximum(np.asarray(eps, dtype=np.float64), spec.min_eps)
+    """
+    Map finite concentration scale(s) ``eps`` to clamped table index/indices in ``[0, n_eps - 1]``.
+
+    :param eps: Scalar or array of finite IGSO(3) noise scales.
+    :param spec: Grid specification defining ``min_eps``, ``max_eps``, and ``n_eps``.
+    :return: Clamped integer index (scalar input) or ``int64`` index array.
+    :raises ValueError: If ``eps`` contains ``NaN`` or ``±Inf``.
+    """
+    raw = np.asarray(eps, dtype=np.float64)
+    if not np.isfinite(raw).all():
+        raise ValueError("eps must be finite (got NaN or Inf)")
+    eps_arr = np.maximum(raw, spec.min_eps)
     idx = (
         (np.log10(eps_arr) - np.log10(spec.min_eps))
         / (np.log10(spec.max_eps) - np.log10(spec.min_eps))
@@ -394,11 +515,11 @@ def sample(
     :param cache_dir: Optional lookup table cache directory.
     :param table: Table variant (``"diffdock_l"`` or ``"pocket"``).
     :return: Sampled rotation angle in radians.
-    :raises ValueError: If ``table`` is not supported.
+    :raises ValueError: If ``table`` is not supported or ``eps`` is non-finite.
     """
     spec = _resolve_table_spec(table)
-    tables = get_so3_tables(cache_dir=cache_dir, table=table)
     eps_idx = int(_eps_to_index(float(eps), spec=spec))
+    tables = get_so3_tables(cache_dir=cache_dir, table=table)
     u = float(rng.random()) if rng is not None else float(np.random.rand())
     return float(np.interp(u, tables.cdf_vals[eps_idx], tables.omegas_array))
 
@@ -475,11 +596,11 @@ def score_vec(
     :param cache_dir: Optional lookup table cache directory.
     :param table: Table variant (``"diffdock_l"`` or ``"pocket"``).
     :return: Score vector of shape ``(3,)`` in float64.
-    :raises ValueError: If ``table`` is not supported.
+    :raises ValueError: If ``table`` is not supported or ``eps`` is non-finite.
     """
     spec = _resolve_table_spec(table)
-    tables = get_so3_tables(cache_dir=cache_dir, table=table)
     eps_idx = int(_eps_to_index(float(eps), spec=spec))
+    tables = get_so3_tables(cache_dir=cache_dir, table=table)
     vec_arr = np.asarray(vec, dtype=np.float64)
     om = float(np.linalg.norm(vec_arr))
     if om < 1e-12:
@@ -539,15 +660,22 @@ def score_norm(
     :param cache_dir: Optional lookup table cache directory.
     :param table: Table variant (``"diffdock_l"`` or ``"pocket"``).
     :return: Expected score norm(s) as float32 NumPy array or ``mx.array``.
-    :raises ValueError: If ``table`` is not supported.
+    :raises ValueError: If ``table`` is not supported or ``eps`` is non-finite.
     """
     spec = _resolve_table_spec(table)
     mx_mod = sys.modules.get("mlx.core")
     is_mlx = mx_mod is not None and isinstance(eps, mx_mod.array)
     eps_np = np.asarray(eps, dtype=np.float64)
-    exp_score_norms = _get_exp_score_norms(cache_dir=cache_dir, table=table)
     idx = _eps_to_index(eps_np, spec=spec)
-    out = np.asarray(exp_score_norms[idx], dtype=np.float32)
+    exp_score_norms = _get_exp_score_norms(cache_dir=cache_dir, table=table)
+    raw = np.asarray(exp_score_norms[idx], dtype=np.float64)
+    if not np.isfinite(raw).all():
+        # Guard the 19 L=2000 Gibbs-ringing NaNs in diffdock_l (eps in [0.000995, 0.001617])
+        # at lookup time, keeping _v1 disk caches bit-compatible and eps >= 0.002 untouched.
+        safe_eps = np.maximum(eps_np, spec.min_eps)
+        asymp = np.sqrt(3.0 / (2.0 * spec.exp_factor * np.pi)) / safe_eps
+        raw = np.where(np.isfinite(raw), raw, asymp)
+    out = np.asarray(raw, dtype=np.float32)
     if is_mlx and mx_mod is not None:
         return mx_mod.array(out, dtype=mx_mod.float32)
     return out
@@ -600,10 +728,29 @@ def axis_angle_to_quaternion(axis_angle: np.ndarray) -> np.ndarray:
 
 
 def quaternion_to_matrix(quaternions: np.ndarray) -> np.ndarray:
-    """Convert real-first quaternion(s) ``(..., 4)`` to rotation matrix(ces) ``(..., 3, 3)``."""
+    """
+    Convert real-first quaternion(s) ``(..., 4)`` to rotation matrix(ces) ``(..., 3, 3)``.
+
+    :param quaternions: Real-first quaternion array of shape ``(..., 4)`` with
+        strictly positive finite squared norm.
+    :return: Rotation matrix array of shape ``(..., 3, 3)`` in float64.
+    :raises ValueError: If ``quaternions`` does not have trailing dimension 4,
+        contains non-finite entries, or has zero / non-finite squared norm.
+    """
     q = np.asarray(quaternions, dtype=np.float64)
+    if q.ndim == 0 or q.shape[-1] != 4:
+        raise ValueError(
+            f"quaternions must have shape (..., 4), got {q.shape}"
+        )
+    if not np.isfinite(q).all():
+        raise ValueError("quaternions must be finite (got NaN or Inf)")
+    norm_sq = np.sum(q * q, axis=-1)
+    if not np.isfinite(norm_sq).all() or np.any(norm_sq <= 0.0):
+        raise ValueError(
+            "quaternions must have strictly positive finite norm (got zero-norm quaternion)"
+        )
     r, i, j, k = q[..., 0], q[..., 1], q[..., 2], q[..., 3]
-    two_s = 2.0 / np.sum(q * q, axis=-1)
+    two_s = 2.0 / norm_sq
     mat = np.stack(
         [
             1.0 - two_s * (j * j + k * k),

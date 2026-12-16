@@ -450,7 +450,9 @@ def convert_single_checkpoint(
     :param out_dir: Destination directory for ``model.safetensors``, YAML, and ``manifest.json``.
     :param role: Model role (``"auto"``, ``"score"``, or ``"confidence"``).
     :param use_ema: Apply ``ema_weights`` when converting wrapped training checkpoints.
-    :param allow_unsafe_pickle: Allow ``weights_only=False`` and ``yaml.full_load`` for legacy files.
+    :param allow_unsafe_pickle: Opt-in to ``torch.load(..., weights_only=False)`` and
+        ``yaml.full_load`` fallback for legacy PyTorch checkpoints and YAML metadata
+        (conversion only; never used at runtime).
     :param verify_mlx: If ``True``, instantiate and strict-load the converted weights in MLX.
     :return: Tuple ``(safetensors_path, manifest_dict)``.
     :raises FileNotFoundError: If ``pt_path`` or ``params_yml`` does not exist.
@@ -590,7 +592,9 @@ def convert_workdir(
     :param score_ckpt: Optional explicit score checkpoint filename inside ``score_model/``.
     :param confidence_ckpt: Optional explicit confidence checkpoint filename inside ``confidence_model/``.
     :param use_ema: Apply ``ema_weights`` from wrapped checkpoints when present.
-    :param allow_unsafe_pickle: Allow ``weights_only=False`` and ``yaml.full_load``.
+    :param allow_unsafe_pickle: Opt-in to ``torch.load(..., weights_only=False)`` and
+        ``yaml.full_load`` fallback for legacy PyTorch checkpoints and YAML metadata
+        (conversion only; never used at runtime).
     :param verify_mlx: If ``True``, strict-load converted weights in MLX for verification.
     :return: Dictionary mapping ``"score_model"`` (and ``"confidence_model"`` when present)
         to manifest dicts.
@@ -656,6 +660,11 @@ def convert_workdir(
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
+    """
+    Build the CLI argument parser for ``diffdock-mlx-convert``.
+
+    :return: Configured :class:`argparse.ArgumentParser` instance.
+    """
     parser = argparse.ArgumentParser(
         prog="diffdock-mlx-convert",
         description=(
@@ -693,7 +702,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--role",
         choices=("auto", "score", "confidence"),
-        default="auto",
+        default=None,
         help="Model role in single-checkpoint mode (default: auto).",
     )
     parser.add_argument(
@@ -726,7 +735,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--allow-unsafe-pickle",
         action="store_true",
         default=False,
-        help="Opt-in to torch.load(..., weights_only=False) for checkpoints with pickled metadata.",
+        help=(
+            "Opt-in to torch.load(..., weights_only=False) and yaml.full_load fallback for "
+            "legacy PyTorch checkpoints and YAML metadata (conversion only; never used at runtime)."
+        ),
     )
     parser.add_argument(
         "--no-verify",
@@ -738,6 +750,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> None:
+    """
+    CLI entry point for ``diffdock-mlx-convert``.
+
+    :param argv: Optional argument list (defaults to ``sys.argv[1:]``).
+    :raises SystemExit: On invalid CLI flag combinations or runtime conversion errors.
+    """
     parser = build_arg_parser()
     args = parser.parse_args(argv)
 
@@ -745,6 +763,32 @@ def main(argv: list[str] | None = None) -> None:
         parser.error("Provide either --workdir (paired bundle) or --ckpt (single checkpoint).")
     if args.workdir is not None and args.ckpt is not None:
         parser.error("Pass either --workdir or --ckpt, not both.")
+
+    if args.workdir is not None:
+        bad_flags = [
+            flag
+            for flag, val in (("--config", args.config), ("--role", args.role))
+            if val is not None
+        ]
+        if bad_flags:
+            parser.error(
+                f"{' and '.join(bad_flags)} cannot be used with --workdir "
+                "(only valid in single-checkpoint --ckpt mode)."
+            )
+    else:
+        bad_flags = [
+            flag
+            for flag, val in (
+                ("--score-ckpt", args.score_ckpt),
+                ("--confidence-ckpt", args.confidence_ckpt),
+            )
+            if val is not None
+        ]
+        if bad_flags:
+            parser.error(
+                f"{' and '.join(bad_flags)} cannot be used with --ckpt "
+                "(only valid in batch --workdir mode)."
+            )
 
     try:
         if args.workdir is not None:
@@ -764,12 +808,17 @@ def main(argv: list[str] | None = None) -> None:
                     f"sha256={meta['sha256'][:16]}..."
                 )
         else:
-            cfg_path = args.config if args.config is not None else args.ckpt.parent / "model_parameters.yml"
+            resolved_role = args.role if args.role is not None else "auto"
+            cfg_path = (
+                args.config
+                if args.config is not None
+                else args.ckpt.parent / "model_parameters.yml"
+            )
             st_path, meta = convert_single_checkpoint(
                 args.ckpt,
                 cfg_path,
                 args.out,
-                role=args.role,
+                role=resolved_role,
                 use_ema=args.use_ema,
                 allow_unsafe_pickle=args.allow_unsafe_pickle,
                 verify_mlx=(not args.no_verify),

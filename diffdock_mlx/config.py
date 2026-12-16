@@ -10,6 +10,7 @@ Implements:
 
 from __future__ import annotations
 
+import logging
 import math
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field, fields, replace
@@ -19,6 +20,8 @@ from types import MappingProxyType
 from typing import Any
 
 import yaml
+
+logger = logging.getLogger(__name__)
 
 # Supported docking workflows (blind DiffDock-L vs. rigid pocket-targeted DiffDock-Pocket/RLDiff)
 VALID_DOCKING_TYPES: tuple[str, ...] = ("blind", "pocket")
@@ -113,29 +116,37 @@ def load_bundled_default_inference_args() -> dict[str, Any]:
 
 @dataclass
 class InferenceConfig:
-    """Complete DiffDock-MLX inference configuration (30 upstream defaults + runtime args)."""
+    """
+    Complete DiffDock-MLX inference configuration (30 upstream defaults + runtime args).
+
+    Seven upstream ``v1.1.3`` keys (``ckpt``, ``confidence_ckpt``, ``different_schedules``,
+    ``limit_failures``, ``old_filtering_model`` / ``old_confidence_model`` alias,
+    ``old_score_model``, and ``resample_rdkit``) are preserved as typed no-op compatibility
+    fields so upstream YAML configs load cleanly without landing in :attr:`extra`.
+    Unrecognized keys are retained in :attr:`extra` with a logged warning.
+    """
 
     # --- 30 upstream v1.1.3 default_inference_args.yaml keys ---
     actual_steps: int | None = 19
-    ckpt: str = "best_ema_inference_epoch_model.pt"
-    confidence_ckpt: str = "best_model_epoch75.pt"
+    ckpt: str = "best_ema_inference_epoch_model.pt"  # Upstream v1.1.3 no-op compat field
+    confidence_ckpt: str = "best_model_epoch75.pt"  # Upstream v1.1.3 no-op compat field
     confidence_model_dir: str | None = "./workdir/v1.1/confidence_model"
-    different_schedules: bool = False
+    different_schedules: bool = False  # Upstream v1.1.3 no-op compat field
     inf_sched_alpha: float = 1.0
     inf_sched_beta: float = 1.0
     inference_steps: int = 20
     initial_noise_std_proportion: float = 1.4601642460337794
-    limit_failures: int = 5
+    limit_failures: int = 5  # Upstream v1.1.3 no-op compat field
     model_dir: str | None = "./workdir/v1.1/score_model"
     no_final_step_noise: bool = True
     no_model: bool = False
     no_random: bool = False
     no_random_pocket: bool = False
     ode: bool = False
-    old_filtering_model: bool = True
-    old_score_model: bool = False
+    old_filtering_model: bool = True  # Upstream v1.1.3 no-op compat field
+    old_score_model: bool = False  # Upstream v1.1.3 no-op compat field
     poses: int = 10
-    resample_rdkit: bool = False
+    resample_rdkit: bool = False  # Upstream v1.1.3 no-op compat field
     sigma_schedule: str = "expbeta"
     temp_psi_rot: float = 0.9022615585677628
     temp_psi_tor: float = 0.5946212391366862
@@ -184,7 +195,8 @@ class InferenceConfig:
         if self.ref_ligand is not None:
             self.ref_ligand = str(self.ref_ligand).strip() or None
         self.pocket_center = _parse_pocket_center(self.pocket_center)
-        self.pocket_buffer = float(self.pocket_buffer)
+        for float_field in sorted(_FLOAT_INFERENCE_FIELDS):
+            setattr(self, float_field, _parse_float(float_field, getattr(self, float_field)))
         for bool_field in sorted(_BOOL_INFERENCE_FIELDS):
             setattr(self, bool_field, _parse_bool(bool_field, getattr(self, bool_field)))
         for int_field in sorted(_INT_INFERENCE_FIELDS):
@@ -195,7 +207,7 @@ class InferenceConfig:
             raise ValueError(
                 f"Unsupported type {self.type!r}; expected one of {VALID_DOCKING_TYPES}."
             )
-        if not math.isfinite(self.pocket_buffer) or self.pocket_buffer < 0.0:
+        if self.pocket_buffer < 0.0:
             raise ValueError(
                 f"pocket_buffer must be a finite non-negative number, got {self.pocket_buffer!r}."
             )
@@ -244,7 +256,7 @@ class InferenceConfig:
 
     @property
     def old_confidence_model(self) -> bool:
-        """Upstream ``inference.py`` alias for ``old_filtering_model``."""
+        """Upstream ``v1.1.3`` ``inference.py`` no-op compatibility alias for ``old_filtering_model``."""
         return self.old_filtering_model
 
     @property
@@ -358,6 +370,24 @@ def _parse_int(key: str, value: Any) -> int:
     return int(value)
 
 
+def _parse_float(key: str, value: Any) -> float:
+    """
+    Coerce and validate a finite floating-point inference parameter.
+
+    :param key: Configuration field name used in error messages.
+    :param value: Candidate numeric value or numeric string (``bool`` rejected).
+    :return: Validated finite ``float``.
+    :raises TypeError: If ``value`` is a ``bool`` or non-convertible type.
+    :raises ValueError: If ``value`` is non-numeric or non-finite (``NaN`` / ``±Inf``).
+    """
+    if isinstance(value, bool):
+        raise TypeError(f"{key} must be a finite float, got bool {value!r}")
+    parsed = float(value)
+    if not math.isfinite(parsed):
+        raise ValueError(f"{key} must be a finite number, got {value!r}")
+    return parsed
+
+
 def _parse_pocket_center(value: Any) -> tuple[float, float, float] | None:
     """
     Parse and validate an optional 3D pocket center coordinate triple.
@@ -417,7 +447,7 @@ def _coerce_inference_value(key: str, value: Any) -> Any:
     if key == "pocket_center":
         return _parse_pocket_center(value)
     if key in _FLOAT_INFERENCE_FIELDS:
-        return float(value)
+        return _parse_float(key, value)
     if key in _INT_INFERENCE_FIELDS:
         return _parse_int(key, value)
     if key in _BOOL_INFERENCE_FIELDS:
@@ -438,6 +468,11 @@ def _split_and_coerce_inference_fields(
             known[key] = _coerce_inference_value(key, value)
         else:
             extra[key] = value
+    if extra:
+        logger.warning(
+            "Unrecognized InferenceConfig key(s) stored in extra: %s",
+            ", ".join(sorted(extra)),
+        )
     return known, extra
 
 
@@ -493,7 +528,7 @@ def load_inference_config(
 
     norm_yaml: dict[str, Any] = {}
     if config_path is not None:
-        cfg_file = Path(config_path)
+        cfg_file = Path(config_path).expanduser()
         if not cfg_file.is_file():
             raise FileNotFoundError(f"Inference config YAML not found: {cfg_file}")
         user_raw = yaml.safe_load(cfg_file.read_text(encoding="utf-8"))
@@ -525,6 +560,13 @@ def load_inference_config(
     merged.update(norm_cli)
 
     _apply_vina_and_pocket_override_rules(merged, norm_cli)
+    if (
+        str(merged.get("rank_by") or "").strip().lower() == "vina"
+        and "rank_by" in norm_yaml
+        and "vina_score" not in norm_yaml
+        and "vina_score" not in norm_cli
+    ):
+        merged["vina_score"] = True
 
     # Resolve/clamp default actual_steps when inference_steps is overridden without actual_steps
     if "actual_steps" not in norm_cli and (
@@ -601,6 +643,52 @@ def merge_inference_config(
             patch["actual_steps"] = eff_inf
 
     return replace(base, **patch)
+
+
+_LM_EMBEDDING_KEYS: tuple[str, ...] = (
+    "esm_embeddings_path",
+    "esm_embeddings_model",
+    "pdbbind_esm_embeddings_path",
+    "moad_esm_embeddings_path",
+    "pdbsidechain_esm_embeddings_path",
+)
+
+
+def resolve_lm_config(params: Mapping[str, Any]) -> tuple[str | None, int]:
+    """
+    Resolve language-model embedding mode and width from ``model_parameters.yml``.
+
+    Unifies LM-embedding resolution across :class:`ModelConfig`, ``DiffDockScoreModel``,
+    ``DiffDockAllAtomScoreModel``, and ``DiffDockConfidenceModel``, handling
+    ``no_aminoacid_identities``, explicit ``lm_embedding_type=False``, raw
+    ``esm_embeddings_model`` passthrough from :meth:`ModelConfig.from_dict`, and
+    explicit ``lm_embedding_dim`` overrides.
+
+    :param params: Mapping or :class:`ModelConfig` loaded from ``model_parameters.yml``.
+    :return: Pair ``(lm_embedding_type, lm_embedding_dim)``.
+    """
+    if bool(params.get("no_aminoacid_identities", False)):
+        return None, 0
+
+    explicit = params.get("lm_embedding_type")
+    if explicit is False:
+        return None, 0
+
+    lm_type: str | None
+    if explicit is not None:
+        lm_type = str(explicit)
+        if lm_type not in ("esm", "precomputed") and params.get("esm_embeddings_model") == lm_type:
+            lm_type = "esm"
+    else:
+        lm_type = "esm" if any(params.get(k) is not None for k in _LM_EMBEDDING_KEYS) else None
+
+    if params.get("lm_embedding_dim") is not None:
+        explicit_dim = int(params["lm_embedding_dim"])
+        lm_dim = explicit_dim if (lm_type is not None or explicit_dim > 0) else 0
+    else:
+        lm_dim = 1280 if lm_type is not None else 0
+
+    return lm_type, lm_dim
 
 
 @dataclass
@@ -683,7 +771,7 @@ class ModelConfig(Mapping[str, Any]):
     pdbbind_esm_embeddings_path: str | None = None
     moad_esm_embeddings_path: str | None = None
     pdbsidechain_esm_embeddings_path: str | None = None
-    lm_embedding_type: str | None = None
+    lm_embedding_type: str | bool | None = None
 
     # Full verbatim YAML dict
     raw: dict[str, Any] = field(default_factory=dict)
@@ -721,17 +809,9 @@ class ModelConfig(Mapping[str, Any]):
 
     @property
     def has_lm_embeddings(self) -> bool:
-        return any(
-            v is not None
-            for v in (
-                self.lm_embedding_type,
-                self.esm_embeddings_path,
-                self.esm_embeddings_model,
-                self.pdbbind_esm_embeddings_path,
-                self.moad_esm_embeddings_path,
-                self.pdbsidechain_esm_embeddings_path,
-            )
-        )
+        """Whether this model expects language-model residue embeddings (``lm_embedding_dim > 0``)."""
+        _, lm_dim = resolve_lm_config(self)
+        return lm_dim > 0
 
     def __iter__(self) -> Iterator[str]:
         return iter(self.raw)
@@ -839,14 +919,21 @@ class ModelConfig(Mapping[str, Any]):
         """
         Load a ``ModelConfig`` from a ``model_parameters.yml`` file.
 
+        Runtime inference always enforces ``allow_unsafe_yaml=False`` (strict
+        ``yaml.safe_load``, enforced by ``load_model_parameters``). Passing
+        ``allow_unsafe_yaml=True`` is a convert-only opt-in intended exclusively for
+        ``diffdock_mlx.convert`` when reading legacy upstream PyTorch YAML files that
+        contain non-safe tags such as ``!!python/tuple``.
+
         :param path: Path to the YAML parameter file.
-        :param allow_unsafe_yaml: If ``True``, fall back to ``yaml.full_load`` when unsafe tags
-            (e.g. ``!!python/tuple``) are present; defaults to ``False`` (strict ``yaml.safe_load``).
+        :param allow_unsafe_yaml: Convert-only opt-in: if ``True``, fall back to
+            ``yaml.full_load`` when non-safe YAML tags (e.g. ``!!python/tuple``) are
+            present; defaults to ``False`` (strict ``yaml.safe_load``).
         :return: Parsed :class:`ModelConfig` instance.
         :raises FileNotFoundError: If ``path`` does not exist.
         :raises TypeError: If the YAML document is not a mapping.
         """
-        yml_path = Path(path)
+        yml_path = Path(path).expanduser()
         if not yml_path.is_file():
             raise FileNotFoundError(f"Model parameters YAML not found: {yml_path}")
         text = yml_path.read_text(encoding="utf-8")
@@ -887,11 +974,12 @@ def load_model_config(
     Load a ``ModelConfig`` from a ``model_parameters.yml`` path or containing directory.
 
     :param path: Path to ``model_parameters.yml`` or a model directory containing it.
-    :param allow_unsafe_yaml: If ``True``, allow non-safe YAML tags via ``yaml.full_load``.
+    :param allow_unsafe_yaml: Convert-only opt-in: if ``True``, allow non-safe YAML tags via
+        ``yaml.full_load`` (runtime inference always uses ``False``).
     :return: Parsed :class:`ModelConfig` instance.
     :raises FileNotFoundError: If the YAML file cannot be found.
     """
-    target = Path(path)
+    target = Path(path).expanduser()
     if target.is_dir():
         target = target / "model_parameters.yml"
     return ModelConfig.from_yaml(target, allow_unsafe_yaml=allow_unsafe_yaml)
@@ -911,4 +999,5 @@ __all__ = [
     "load_inference_config",
     "load_model_config",
     "merge_inference_config",
+    "resolve_lm_config",
 ]

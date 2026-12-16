@@ -307,7 +307,68 @@ def _compute_component_update(
     rng: np.random.Generator,
     z_override: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Compute one component's reverse SDE or probability-flow ODE perturbation."""
+    """
+    Compute one component's reverse SDE or probability-flow ODE perturbation.
+
+    :param score: Sanitized score vector for the current component.
+    :param sigma: Current noise scale ``sigma >= 0``.
+    :param sigma_min: Minimum noise scale bound ``sigma_min > 0``.
+    :param sigma_max: Maximum noise scale bound ``sigma_max >= sigma_min``.
+    :param g: SDE diffusion coefficient ``g(t)``.
+    :param dt: Non-negative reverse diffusion step size ``dt >= 0``.
+    :param ode: If ``True``, use deterministic probability-flow ODE drift.
+    :param no_noise: If ``True``, suppress stochastic Gaussian noise.
+    :param temp_sampling: Chroma inverse-temperature scale (``> 0``).
+    :param temp_psi: Chroma Langevin churn parameter (``>= -1.0``).
+    :param temp_sigma_data: Log-space interpolation exponent for ``sigma_data``.
+    :param rng: Per-sample ``np.random.Generator``.
+    :param z_override: Optional injected standard normal array.
+    :return: Component update array with the same shape as ``score``.
+    :raises ValueError: If ``temp_sampling <= 0``, ``temp_psi < -1``, ``dt < 0``,
+        ``sigma < 0``, sigma bounds are invalid, or any scalar parameter is non-finite.
+    """
+    if (
+        isinstance(temp_sampling, bool)
+        or not math.isfinite(temp_sampling)
+        or temp_sampling <= 0.0
+    ):
+        raise ValueError(
+            f"temp_sampling must be finite and positive, got {temp_sampling!r}"
+        )
+    if (
+        isinstance(temp_psi, bool)
+        or not math.isfinite(temp_psi)
+        or temp_psi < -1.0
+    ):
+        raise ValueError(
+            f"temp_psi must be finite and >= -1.0, got {temp_psi!r}"
+        )
+    if isinstance(temp_sigma_data, bool) or not math.isfinite(temp_sigma_data):
+        raise ValueError(
+            f"temp_sigma_data must be finite, got {temp_sigma_data!r}"
+        )
+    if isinstance(dt, bool) or not math.isfinite(dt) or dt < 0.0:
+        raise ValueError(f"dt must be finite and non-negative, got {dt!r}")
+    if isinstance(sigma, bool) or not math.isfinite(sigma) or sigma < 0.0:
+        raise ValueError(f"sigma must be finite and non-negative, got {sigma!r}")
+    if temp_sampling != 1.0:
+        if (
+            isinstance(sigma_min, bool)
+            or not math.isfinite(sigma_min)
+            or sigma_min <= 0.0
+        ):
+            raise ValueError(
+                f"sigma_min must be finite and positive, got {sigma_min!r}"
+            )
+        if (
+            isinstance(sigma_max, bool)
+            or not math.isfinite(sigma_max)
+            or sigma_max < sigma_min
+        ):
+            raise ValueError(
+                f"sigma_max ({sigma_max!r}) must be finite and >= sigma_min ({sigma_min!r})"
+            )
+
     if ode:
         if temp_sampling != 1.0:
             sigma_data = math.exp(
@@ -364,6 +425,8 @@ def compute_perturbations(
     :param rng: Optional per-sample ``np.random.Generator``.
     :param noise: Optional injected ``(z_tr, z_rot, z_tor)`` standard normal arrays.
     :return: Tuple ``(tr_perturb, rot_perturb, tor_perturb)``.
+    :raises ValueError: If ``rot_g_mode``, temperature parameters, ``dt``, or sigma bounds
+        are invalid.
     """
     tr_score, rot_score, tor_score, _ = sanitize_scores(scores[0], scores[1], scores[2])
     tr_sigma, rot_sigma, tor_sigma = float(sigmas[0]), float(sigmas[1]), float(sigmas[2])
