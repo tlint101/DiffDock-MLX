@@ -1,6 +1,6 @@
 """CSV batch input loader, multi-record ``.sdf`` pose writer, and batch results CSV writer.
 
-Pure Python stdlib ``csv`` + RDKit (zero ``pandas`` dependency):
+Pure Python stdlib ``csv`` + RDKit (optional ``pandas`` is lazily imported only when DataFrame I/O is requested):
 - Parses ``name,smiles`` batch CSVs (preserving arbitrary extra user columns verbatim,
   accepting a shared ``--protein_path`` or per-row ``protein_path`` override, optional
   per-row pocket columns ``ref_ligand`` and ``pocket_center_{x,y,z}``, and failing

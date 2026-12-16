@@ -131,7 +131,7 @@ def randomize_position(
 
     Supports both upstream DiffDock prior conventions:
 
-    - **Blind DiffDock-L (default, ``.ref/DiffDock/utils/sampling.py:16-58``):**
+    - **Blind DiffDock-L (default, upstream ``gcorso/DiffDock`` ``utils/sampling.py``):**
       1. If flexible and ``not no_torsion``, apply uniform torsion angles in ``[-pi, pi)``.
       2. Center ligand at origin, apply uniform random SO(3) rotation, shift to
          ``center_pocket = mean(rec_pos, axis=0)``.

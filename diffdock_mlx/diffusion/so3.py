@@ -104,7 +104,15 @@ def _resolve_table_spec(table: str) -> _SO3TableSpec:
 
 @dataclass(frozen=True)
 class SO3Tables:
-    """Precomputed IGSO(3) lookup tables matching upstream ``utils/so3.py``."""
+    """
+    Precomputed IGSO(3) lookup tables matching upstream ``utils/so3.py``.
+
+    :ivar omegas_array: Rotation angle grid in ``(0, pi]`` of shape ``(X_N,)``, ``float64``.
+    :ivar cdf_vals: Cumulative distribution table of shape ``(N_EPS, X_N)``, ``float64``.
+    :ivar score_norms: Per-angle radial score magnitudes of shape ``(N_EPS, X_N)``, ``float64``.
+    :ivar exp_score_norms: Expected score norms ``sqrt(E[||s||^2] / pi)`` of shape ``(N_EPS,)``,
+        ``float64``.
+    """
 
     omegas_array: np.ndarray  # (X_N,) float64
     cdf_vals: np.ndarray  # (N_EPS, X_N) float64
@@ -274,18 +282,6 @@ def get_so3_tables(
     )
 
 
-def get_pocket_so3_tables(cache_dir: Path | str | None = None) -> SO3Tables:
-    """
-    Load (or compute and atomically cache) the DiffDock-Pocket / RLDiff IGSO(3) tables.
-
-    Cached separately from DiffDock-L under ``<cache_dir>/pocket_so3_tables_v1.npz``.
-
-    :param cache_dir: Optional cache directory; defaults to ``~/.cache/diffdock-mlx/tables/``.
-    :return: Precomputed Pocket :class:`SO3Tables` instance.
-    """
-    return get_so3_tables(cache_dir=cache_dir, table="pocket")
-
-
 def _eps_to_index(
     eps: float | np.ndarray, *, spec: _SO3TableSpec = _DIFFDOCK_L_SPEC
 ) -> np.ndarray | int:
@@ -336,23 +332,6 @@ def sample(
     return float(np.interp(u, tables.cdf_vals[eps_idx], tables.omegas_array))
 
 
-def pocket_so3_sample(
-    eps: float,
-    rng: np.random.Generator | None = None,
-    *,
-    cache_dir: Path | str | None = None,
-) -> float:
-    """
-    Sample a rotation angle ``omega in (0, pi]`` from the Pocket IGSO(3) density.
-
-    :param eps: IGSO(3) concentration scale ``eps > 0``.
-    :param rng: Optional NumPy random generator for deterministic sampling.
-    :param cache_dir: Optional lookup table cache directory.
-    :return: Sampled rotation angle in radians.
-    """
-    return sample(eps, rng=rng, cache_dir=cache_dir, table="pocket")
-
-
 def sample_vec(
     eps: float,
     rng: np.random.Generator | None = None,
@@ -374,23 +353,6 @@ def sample_vec(
     norm = float(np.linalg.norm(vec))
     vec = np.array([1.0, 0.0, 0.0], dtype=np.float64) if norm < 1e-12 else vec / norm
     return (vec * sample(eps, rng=rng, cache_dir=cache_dir, table=table)).astype(np.float64)
-
-
-def pocket_so3_sample_vec(
-    eps: float,
-    rng: np.random.Generator | None = None,
-    *,
-    cache_dir: Path | str | None = None,
-) -> np.ndarray:
-    """
-    Sample an axis-angle rotation vector ``(3,)`` from the Pocket IGSO(3)(eps) table.
-
-    :param eps: IGSO(3) concentration scale ``eps > 0``.
-    :param rng: Optional NumPy random generator for deterministic sampling.
-    :param cache_dir: Optional lookup table cache directory.
-    :return: Axis-angle vector of shape ``(3,)`` in float64.
-    """
-    return sample_vec(eps, rng=rng, cache_dir=cache_dir, table="pocket")
 
 
 def score_vec(
@@ -419,23 +381,6 @@ def score_vec(
         return np.zeros_like(vec_arr)
     mag = float(np.interp(om, tables.omegas_array, tables.score_norms[eps_idx]))
     return mag * vec_arr / om
-
-
-def pocket_so3_score_vec(
-    eps: float,
-    vec: np.ndarray,
-    *,
-    cache_dir: Path | str | None = None,
-) -> np.ndarray:
-    """
-    Evaluate the DiffDock-Pocket IGSO(3) score vector at axis-angle ``vec``.
-
-    :param eps: IGSO(3) concentration scale ``eps > 0``.
-    :param vec: Axis-angle rotation vector of shape ``(3,)``.
-    :param cache_dir: Optional lookup table cache directory.
-    :return: Score vector of shape ``(3,)`` in float64.
-    """
-    return score_vec(eps, vec, cache_dir=cache_dir, table="pocket")
 
 
 @overload
@@ -493,38 +438,15 @@ def score_norm(
     return out
 
 
-@overload
-def pocket_so3_score_norm(
-    eps: mx.array, *, cache_dir: Path | str | None = None
-) -> mx.array: ...
-
-
-@overload
-def pocket_so3_score_norm(
-    eps: float | np.ndarray, *, cache_dir: Path | str | None = None
-) -> np.ndarray: ...
-
-
-def pocket_so3_score_norm(
-    eps: float | np.ndarray | mx.array,
-    *,
-    cache_dir: Path | str | None = None,
-) -> np.ndarray | mx.array:
-    """
-    Look up the DiffDock-Pocket / RLDiff expected IGSO(3) score norm as float32.
-
-    :param eps: Scalar or array of IGSO(3) noise scales.
-    :param cache_dir: Optional lookup table cache directory.
-    :return: Expected score norm(s) as float32 NumPy array or ``mx.array``.
-    """
-    return score_norm(eps, cache_dir=cache_dir, table="pocket")
-
-
 def axis_angle_to_quaternion(axis_angle: np.ndarray) -> np.ndarray:
-    """Convert axis-angle vector(s) ``(..., 3)`` to unit quaternion(s) ``(..., 4)`` (real-first).
+    """
+    Convert axis-angle vector(s) ``(..., 3)`` to real-first unit quaternion(s) ``(..., 4)``.
 
-    Matches ``.ref/DiffDock/utils/geometry.py:39-69`` verbatim, including the small-angle
-    Taylor expansion ``0.5 - angle^2 / 48`` for ``|angle| < 1e-6``.
+    Matches upstream ``gcorso/DiffDock`` ``utils/geometry.py`` verbatim, including the
+    small-angle Taylor expansion ``0.5 - angle^2 / 48`` for ``|angle| < 1e-6``.
+
+    :param axis_angle: Axis-angle rotation vector(s) of shape ``(..., 3)`` in radians.
+    :return: Real-first unit quaternion array ``(w, x, y, z)`` of shape ``(..., 4)`` in float64.
     """
     aa = np.asarray(axis_angle, dtype=np.float64)
     angles = np.linalg.norm(aa, axis=-1, keepdims=True)
@@ -581,7 +503,12 @@ def quaternion_to_matrix(quaternions: np.ndarray) -> np.ndarray:
 
 
 def axis_angle_to_matrix(axis_angle: np.ndarray) -> np.ndarray:
-    """SO(3) exponential map: axis-angle ``(..., 3)`` -> rotation matrix ``(..., 3, 3)``."""
+    """
+    Evaluate the SO(3) exponential map from axis-angle vector(s) to rotation matrix(ces).
+
+    :param axis_angle: Axis-angle rotation vector(s) of shape ``(..., 3)`` in radians.
+    :return: Rotation matrix array of shape ``(..., 3, 3)`` in float64.
+    """
     return quaternion_to_matrix(axis_angle_to_quaternion(axis_angle))
 
 
@@ -590,9 +517,15 @@ def apply_so3_rotation(
     rot_vec: np.ndarray,
     tr_vec: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Rotate coordinates ``(N, 3)`` around their geometric center by ``exp(rot_vec)`` (+ translation).
+    """
+    Rotate coordinates ``(N, 3)`` around their geometric center by ``exp(rot_vec)`` (+ translation).
 
-    Matches ``.ref/DiffDock/utils/diffusion_utils.py:36-38, 84-86`` verbatim.
+    Matches upstream ``gcorso/DiffDock`` ``utils/diffusion_utils.py`` rigid-body update convention.
+
+    :param pos: Input 3D coordinates of shape ``(N, 3)``.
+    :param rot_vec: Axis-angle rotation vector of shape ``(3,)`` in radians.
+    :param tr_vec: Optional translation vector of shape ``(3,)`` added after rotation.
+    :return: Transformed 3D coordinates of shape ``(N, 3)`` in float32.
     """
     pts = np.asarray(pos, dtype=np.float64)
     center = np.mean(pts, axis=0, keepdims=True)
@@ -605,27 +538,12 @@ def apply_so3_rotation(
 
 __all__ = [
     "DEFAULT_TABLES_CACHE_DIR",
-    "L_EXPANSION",
-    "MAX_EPS",
-    "MIN_EPS",
-    "N_EPS",
-    "POCKET_L_EXPANSION",
-    "POCKET_MAX_EPS",
-    "POCKET_MIN_EPS",
-    "POCKET_N_EPS",
-    "POCKET_X_N",
     "VALID_SO3_TABLES",
-    "X_N",
     "SO3Tables",
     "apply_so3_rotation",
     "axis_angle_to_matrix",
     "axis_angle_to_quaternion",
-    "get_pocket_so3_tables",
     "get_so3_tables",
-    "pocket_so3_sample",
-    "pocket_so3_sample_vec",
-    "pocket_so3_score_norm",
-    "pocket_so3_score_vec",
     "quaternion_to_matrix",
     "sample",
     "sample_vec",

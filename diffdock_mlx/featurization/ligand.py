@@ -43,7 +43,7 @@ _AUTODOCK_ATOM_TYPE_TO_ELEMENT: dict[str, str] = {
     "HS": "H",
 }
 
-# Exact verbatim feature tables from `.ref/DiffDock/datasets/process_mols.py:24-57`.
+# Verbatim categorical atom feature tables from upstream gcorso/DiffDock (datasets/process_mols.py).
 ALLOWABLE_FEATURES: dict[str, list[Any]] = {
     "possible_atomic_num_list": list(range(1, 119)) + ["misc"],
     "possible_chirality_list": [
@@ -135,15 +135,29 @@ class LigandData:
 
     @property
     def num_atoms(self) -> int:
+        """Return the number of atoms in the featurized ligand.
+
+        :return: Heavy-atom count ``N_lig``.
+        """
         return int(self.pos.shape[0])
 
     @property
     def num_bonds(self) -> int:
+        """Return the number of undirected covalent bonds in the ligand.
+
+        :return: Undirected covalent bond count ``E_cov // 2``.
+        """
         return int(self.edge_index.shape[1] // 2)
 
 
 def safe_index(allowable: Sequence[Any], value: Any) -> int:
-    """Return index of ``value`` in ``allowable``, or the final ``'misc'`` index."""
+    """
+    Return index of ``value`` in ``allowable``, or the final ``'misc'`` index.
+
+    :param allowable: Ordered sequence of allowable feature values ending in a fallback entry.
+    :param value: Feature value to look up.
+    :return: Matching 0-based index, or ``len(allowable) - 1`` if absent.
+    """
     try:
         return allowable.index(value)
     except ValueError:
@@ -315,6 +329,8 @@ def generate_conformer(
     :param use_etkdgv3: Use ``ETKDGv3`` (default ``True``); set ``False`` for ``ETKDGv2``.
     :param optimize: Run MMFF/UFF optimization after normal ETKDG embedding (default ``True``).
     :return: ``True`` if the ``useRandomCoords=True`` fallback was triggered, else ``False``.
+    :raises ValueError: If RDKit fails to embed a 3D conformer even with
+        ``useRandomCoords=True``.
     """
     ps = AllChem.ETKDGv3() if use_etkdgv3 else AllChem.ETKDGv2()
     if seed is not None:
@@ -346,9 +362,13 @@ def generate_conformer(
 
 
 def featurize_ligand_atoms(mol: Chem.Mol) -> np.ndarray:
-    """Compute exact 16-column categorical ligand atom features (``lig_feature_dims``).
+    """
+    Compute exact 16-column categorical ligand atom features (``LIG_FEATURE_DIMS``).
 
-    Matches ``.ref/DiffDock/datasets/process_mols.py:lig_atom_featurizer`` verbatim.
+    Matches upstream ``gcorso/DiffDock`` ``datasets/process_mols.py:lig_atom_featurizer`` verbatim.
+
+    :param mol: Sanitized RDKit ligand molecule.
+    :return: Categorical atom feature index array of shape ``(N_lig, 16)`` in ``int64``.
     """
     ringinfo = mol.GetRingInfo()
     num_atoms = mol.GetNumAtoms()
@@ -394,11 +414,16 @@ def featurize_ligand_atoms(mol: Chem.Mol) -> np.ndarray:
 
 
 def build_ligand_covalent_graph(mol: Chem.Mol) -> tuple[np.ndarray, np.ndarray]:
-    """Build directed intra-ligand covalent edges and 4-dim one-hot bond features.
+    """
+    Build directed intra-ligand covalent edges and 4-dim one-hot bond features.
 
-    Matches ``.ref/DiffDock/datasets/process_mols.py:get_lig_graph`` verbatim:
+    Matches upstream ``gcorso/DiffDock`` ``datasets/process_mols.py:get_lig_graph`` verbatim:
     each RDKit bond emits consecutive directed pairs ``(u, v), (v, u)``;
     ``BT.UNSPECIFIED`` maps to bond class ``0``.
+
+    :param mol: Sanitized RDKit ligand molecule.
+    :return: Tuple ``(edge_index, edge_attr)`` where ``edge_index`` has shape ``(2, 2 * B)``
+        (``int64``) and ``edge_attr`` has shape ``(2 * B, 4)`` (``float32``).
     """
     num_bonds = mol.GetNumBonds()
     if num_bonds == 0:
@@ -464,16 +489,25 @@ def get_transformation_mask(
     num_atoms: int,
     edge_index: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Identify rotatable covalent bonds and atom rotation masks (pure NumPy/Python).
+    """
+    Identify rotatable covalent bonds and atom rotation masks (pure NumPy/Python).
 
-    Matches ``.ref/DiffDock/utils/torsion.py:get_transformation_mask`` verbatim, while
-    cleanly handling rigid ligands (``num_rot_bonds == 0`` -> ``mask_rotate`` of shape
+    Matches upstream ``gcorso/DiffDock`` ``utils/torsion.py:get_transformation_mask`` verbatim,
+    while cleanly handling rigid ligands (``num_rot_bonds == 0`` -> ``mask_rotate`` of shape
     ``(0, num_atoms)``) and disconnected fragments without requiring NetworkX or PyG.
 
     For every rotatable bond ``k`` corresponding to directed edge ``(u, v)`` where
     ``edge_mask[e_idx] == True``:
     - ``mask_rotate[k, u] == False`` (anchor side)
     - ``mask_rotate[k, v] == True`` (smaller side rotated around bond axis ``u - v``)
+
+    :param num_atoms: Number of atoms ``N_lig`` in the ligand.
+    :param edge_index: Bidirectional covalent edge indices of shape ``(2, E_cov)`` with
+        consecutive reverse pairs ``(u, v), (v, u)``.
+    :return: Tuple ``(edge_mask, mask_rotate)`` where ``edge_mask`` has shape ``(E_cov,)``
+        (``bool``) and ``mask_rotate`` has shape ``(num_rot_bonds, num_atoms)`` (``bool``).
+    :raises ValueError: If ``edge_index`` has an odd number of edges or non-consecutive
+        reverse pairs.
     """
     num_edges = int(edge_index.shape[1])
     if num_atoms == 0 or num_edges == 0:
@@ -625,6 +659,9 @@ def prepare_ligand_conformer(
     :param center: Subtract mean ligand position so ``pos`` is centered at ``(0, 0, 0)``
         (default ``True``, matching ``utils/inference_utils.py:236-237``).
     :return: ``LigandData`` containing RDKit mol, features, coordinates, edges, and masks.
+    :raises FileNotFoundError: If a structure file path does not exist on disk.
+    :raises ValueError: If the ligand cannot be parsed, fails 3D conformer embedding,
+        has zero remaining atoms, or produces non-finite coordinates.
     """
     mol = _load_input_mol(ligand_description)
 

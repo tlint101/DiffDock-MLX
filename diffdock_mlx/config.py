@@ -2,7 +2,8 @@
 
 Implements:
 - ``InferenceConfig`` backed by bundled ``diffdock_mlx/default_inference_args.yaml``
-  (all 30 verified upstream ``v1.1.3`` keys plus runtime/CLI fields).
+  (33 bundled defaults: 30 upstream ``v1.1.3`` keys + 3 PoseBusters defaults, plus
+  runtime/CLI fields).
 - ``load_inference_config(config_path=None, cli_overrides=None)`` with strict 3-tier
   precedence: bundled defaults < ``--config`` YAML < explicit non-None CLI flags.
 - ``ModelConfig`` & ``load_model_config(path)`` for upstream/custom ``model_parameters.yml``.
@@ -64,7 +65,7 @@ POCKET_DEFAULT_INFERENCE_ARGS: Mapping[str, Any] = MappingProxyType(
 @dataclass
 class InferenceConfig:
     """
-    Complete DiffDock-MLX inference configuration (30 upstream defaults + runtime args).
+    Complete DiffDock-MLX inference configuration (33 bundled defaults + runtime args).
 
     Seven upstream ``v1.1.3`` keys (``ckpt``, ``confidence_ckpt``, ``different_schedules``,
     ``limit_failures``, ``old_filtering_model`` / ``old_confidence_model`` alias,
@@ -73,7 +74,7 @@ class InferenceConfig:
     Unrecognized keys are retained in :attr:`extra` with a logged warning.
     """
 
-    # --- 30 upstream v1.1.3 default_inference_args.yaml keys ---
+    # --- 30 upstream v1.1.3 default_inference_args.yaml keys (+ 3 PoseBusters keys below = 33 bundled) ---
     actual_steps: int | None = 19
     ckpt: str = "best_ema_inference_epoch_model.pt"  # Upstream v1.1.3 no-op compat field
     confidence_ckpt: str = "best_model_epoch75.pt"  # Upstream v1.1.3 no-op compat field

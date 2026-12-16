@@ -11,7 +11,8 @@ Provides:
   edge-to-node scatter reductions compatible with ``mx.compile``.
 - ``sinusoidal_embedding`` / ``get_timestep_embedding``: Diffusion timestep encodings.
 - ``GaussianSmearing``: Radial basis distance expansion (constant ``_offset`` buffer
-  outside ``parameters()`` so Phase 4 strips ``*.distance_expansion.offset`` cleanly).
+  outside ``parameters()`` so checkpoint conversion omits ``*.distance_expansion.offset``
+  cleanly).
 - ``AtomEncoder`` (for ``CGModel`` and Pocket score models) and ``OldAtomEncoder``
   (for ``AAOldModel`` and Pocket confidence models).
 - ``TensorProductConvLayer`` (for ``CGModel``) and ``OldTensorProductConvLayer``
@@ -59,6 +60,16 @@ class EquivariantBatchNorm(nn.Module):
         affine: bool = True,
         include_bias: bool = True,
     ) -> None:
+        """
+        Initialize an ``EquivariantBatchNorm`` layer.
+
+        :param irreps: Input/output irreducible representations specification.
+        :param eps: Numerical stability constant added to variance (must be ``> 0``).
+        :param momentum: Exponential moving-average momentum for running statistics.
+        :param affine: Learn per-irrep scale weights (and scalar biases when ``include_bias``).
+        :param include_bias: Learn additive biases for ``0e`` scalar irreps when ``affine=True``.
+        :raises ValueError: If ``eps <= 0``.
+        """
         super().__init__()
         if eps <= 0.0:
             raise ValueError(f"eps must be positive, got {eps}")
@@ -216,6 +227,13 @@ class EquivariantBatchNorm(nn.Module):
         return mx.concatenate(out_chunks, axis=-1).reshape(orig_shape)
 
     def __call__(self, x: mx.array) -> mx.array:
+        """
+        Normalize equivariant feature tensor ``x`` in eval or train mode.
+
+        :param x: Input tensor of shape ``(batch, ..., irreps.dim)``.
+        :return: Equivariantly normalized tensor with the same shape as ``x``.
+        :raises ValueError: If ``x.ndim < 2`` or ``x.shape[-1] != self.irreps.dim``.
+        """
         if x.ndim < 2:
             raise ValueError(
                 f"EquivariantBatchNorm expects at least 2D input (batch, ..., dim), got shape {x.shape}"
@@ -370,8 +388,8 @@ class GaussianSmearing(nn.Module):
     """Gaussian radial basis distance expansion matching ``models/layers.py``.
 
     Stores ``_offset`` with a leading underscore so it remains a fixed constant
-    buffer outside ``model.parameters()`` (matching Phase 4 stripping of
-    ``*.distance_expansion.offset``).
+    buffer outside ``model.parameters()`` (matching checkpoint conversion stripping
+    of ``*.distance_expansion.offset``).
     """
 
     def __init__(
@@ -457,6 +475,14 @@ class AtomEncoder(nn.Module):
         sigma_embed_dim: int,
         lm_embedding_dim: int = 0,
     ) -> None:
+        """
+        Initialize the categorical, continuous, and optional LM node feature encoder.
+
+        :param emb_dim: Output node embedding dimension.
+        :param feature_dims: Tuple ``(categorical_vocab_sizes, num_continuous_features)``.
+        :param sigma_embed_dim: Diffusion timestep/sigma embedding width.
+        :param lm_embedding_dim: Language-model embedding width (``0`` when unused).
+        """
         super().__init__()
         self.atom_embedding_list = [nn.Embedding(int(dim), emb_dim) for dim in feature_dims[0]]
         self.num_categorical_features = len(feature_dims[0])
@@ -469,6 +495,13 @@ class AtomEncoder(nn.Module):
             )
 
     def __call__(self, x: mx.array) -> mx.array:
+        """
+        Encode categorical and additional continuous/LM features into ``emb_dim`` vectors.
+
+        :param x: Input node feature matrix of shape ``(N, num_features)``.
+        :return: Encoded node embeddings of shape ``(N, emb_dim)``.
+        :raises ValueError: If ``x.shape[1]`` does not match the expected feature count.
+        """
         expected = self.num_categorical_features + self.additional_features_dim
         if x.shape[1] != expected:
             raise ValueError(f"AtomEncoder expected {expected} features, got {x.shape[1]}")
@@ -1298,6 +1331,21 @@ class TensorProductConvLayer(nn.Module):
         edge_mask: mx.array | None = None,
         receiver_attr: mx.array | None = None,
     ) -> mx.array:
+        """
+        Alias for :meth:`forward_single` on single-group layers (``edge_groups == 1``).
+
+        :param sender_attr: Sender node feature tensor of shape ``(N_src, in_dim)``.
+        :param edge_src: Sender node indices of shape ``(E,)``.
+        :param edge_dst: Receiver node indices of shape ``(E,)`` (with optional sink ``out_nodes``).
+        :param edge_attr: Edge feature tensor of shape ``(E, n_edge_features)``.
+        :param edge_sh: Edge spherical harmonics of shape ``(E, sh_dim)``.
+        :param out_nodes: Number of receiver nodes (defaults to ``sender_attr.shape[0]``).
+        :param reduce: Scatter reduction (``"mean"`` or ``"sum"``).
+        :param edge_mask: Optional binary float mask of shape ``(E,)`` for bucket padding.
+        :param receiver_attr: Optional receiver node tensor for residual addition.
+        :return: Updated receiver features of shape ``(out_nodes, out_size)``.
+        :raises ValueError: If ``edge_groups != 1`` or ``reduce`` is unsupported.
+        """
         return self.forward_single(
             sender_attr,
             edge_src,

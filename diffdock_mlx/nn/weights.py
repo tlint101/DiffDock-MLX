@@ -51,7 +51,13 @@ def _cfg_get(cfg: Any, key: str, default: Any = None) -> Any:
     return getattr(cfg, key, default)
 
 
-def _is_offline_mode() -> bool:
+def is_offline_mode() -> bool:
+    """
+    Return ``True`` when ``HF_HUB_OFFLINE`` is enabled in the environment.
+
+    :return: ``True`` if ``HF_HUB_OFFLINE`` is ``"1"``, ``"true"``, or ``"yes"``
+        (case-insensitive), otherwise ``False``.
+    """
     return os.environ.get("HF_HUB_OFFLINE", "").strip().lower() in {"1", "true", "yes"}
 
 
@@ -59,11 +65,20 @@ def _is_model_leaf_dir(path: Path) -> bool:
     return (path / "model.safetensors").is_file() and (path / "model_parameters.yml").is_file()
 
 
-def _is_esm2_model_dir(path: Path) -> bool:
+def is_esm2_model_dir(path: str | Path) -> bool:
+    """
+    Return ``True`` when ``path`` contains a complete local ESM-2 checkpoint bundle.
+
+    Checks for ``config.json``, ``vocab.txt``, and ``model.safetensors``.
+
+    :param path: Candidate directory path to inspect.
+    :return: ``True`` if all three required ESM-2 files exist under ``path``.
+    """
+    root = Path(path)
     return (
-        (path / "config.json").is_file()
-        and (path / "vocab.txt").is_file()
-        and (path / "model.safetensors").is_file()
+        (root / "config.json").is_file()
+        and (root / "vocab.txt").is_file()
+        and (root / "model.safetensors").is_file()
     )
 
 
@@ -104,7 +119,7 @@ def resolve_esm2_model_dir(cfg: Any = None) -> Path:
     bundle_dir = _normalize_optional_path(
         _cfg_get(cfg, "model_dir"), _UPSTREAM_LEGACY_SCORE_DIRS
     )
-    if bundle_dir is not None and _is_esm2_model_dir(bundle_dir / "esm2"):
+    if bundle_dir is not None and is_esm2_model_dir(bundle_dir / "esm2"):
         return bundle_dir / "esm2"
     return DEFAULT_DOWNLOAD_DIR / "esm2"
 
@@ -163,8 +178,14 @@ def _get_docking_type(cfg: Any) -> str:
     return normalized or "blind"
 
 
-def _repo_id_slug(repo_id: str) -> str:
-    """Convert a Hugging Face ``repo_id`` into a safe single-segment directory name."""
+def repo_id_slug(repo_id: str) -> str:
+    """
+    Convert a Hugging Face ``repo_id`` or revision into a safe single-segment directory name.
+
+    :param repo_id: Hugging Face repository ID or revision string.
+    :return: Sanitized single-segment directory slug.
+    :raises ValueError: If ``repo_id`` yields an empty slug after sanitization.
+    """
     cleaned = re.sub(r"[^A-Za-z0-9._-]+", "__", repo_id.strip())
     cleaned = re.sub(r"\.{2,}", "_", cleaned).strip("._-")
     if not cleaned:
@@ -238,9 +259,9 @@ def _resolve_blind_hf_dir(
     """
     target = download_dir
     if repo_id != DEFAULT_HF_REPO_ID:
-        target = target / _repo_id_slug(repo_id)
+        target = target / repo_id_slug(repo_id)
     if revision != DEFAULT_HF_REVISION:
-        target = target / f"rev__{_repo_id_slug(revision)}"
+        target = target / f"rev__{repo_id_slug(revision)}"
     return target
 
 
@@ -432,7 +453,7 @@ def _download_hf_snapshot(
         "revision": rev_clean,
         "allow_patterns": eff_allow,
         "local_dir": str(target_dir),
-        "local_files_only": _is_offline_mode(),
+        "local_files_only": is_offline_mode(),
     }
     if eff_ignore is not None:
         dl_kwargs["ignore_patterns"] = eff_ignore
@@ -876,3 +897,22 @@ def load_score_and_confidence_models(
         use_custom_kernel=use_custom_kernel,
     )
     return score_model, score_params, conf_model, conf_params
+
+
+__all__ = [
+    "DEFAULT_DOWNLOAD_DIR",
+    "DEFAULT_HF_REPO_ID",
+    "DEFAULT_HF_REVISION",
+    "DOWNLOAD_DIR_ENV_VAR",
+    "HF_REPO_ENV_VAR",
+    "HF_REVISION_ENV_VAR",
+    "is_esm2_model_dir",
+    "is_offline_mode",
+    "load_model_parameters",
+    "load_score_and_confidence_models",
+    "load_single_model",
+    "repo_id_slug",
+    "resolve_download_dir",
+    "resolve_esm2_model_dir",
+    "resolve_model_dirs",
+]

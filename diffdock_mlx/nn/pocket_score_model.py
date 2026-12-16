@@ -1,9 +1,9 @@
 """DiffDock-Pocket / RLDiff all-atom SE(3)-equivariant score model.
 
-Pure-MLX port of ``.ref/DiffDock-Pocket/models/all_atom_score_model.py:TensorProductScoreModel``
-for rigid pocket-targeted docking (e.g. OPIG ``DD_Pocket_RL_score_model.pt`` with
-``ns=60, nv=10, num_conv_layers=6, sh_lmax=1, use_old_atom_encoder=False``) and
-legacy ``OldAtomEncoder`` checkpoints.
+Pure-MLX port of upstream ``DiffDock-Pocket`` ``TensorProductScoreModel``
+(``models/all_atom_score_model.py``) for rigid pocket-targeted docking (e.g. OPIG
+``DD_Pocket_RL_score_model.pt`` with ``ns=60, nv=10, num_conv_layers=6, sh_lmax=1,
+use_old_atom_encoder=False``) and legacy ``OldAtomEncoder`` checkpoints.
 
 Runtime zero-PyTorch guarantee: this module never imports ``torch`` or ``torch_geometric``.
 """
@@ -105,8 +105,8 @@ def _resolve_pocket_score_norms(
     """
     Resolve Pocket IGSO(3) and wrapped-normal torus score norms with override support.
 
-    Uses :func:`diffdock_mlx.diffusion.so3.pocket_so3_score_norm` (``exp(-l*(l+1)*eps**2)``,
-    no ``0.5`` factor) rather than the blind DiffDock-L table.
+    Uses :func:`diffdock_mlx.diffusion.so3.score_norm` with ``table="pocket"``
+    (``exp(-l*(l+1)*eps**2)``, no ``0.5`` factor) rather than the blind DiffDock-L table.
 
     :param rot_sigma: Rotation noise level ``sigma_rot``.
     :param tor_sigma: Torsion noise level ``sigma_tor``.
@@ -125,9 +125,11 @@ def _resolve_pocket_score_norms(
     eff_tor = ov_tor if ov_tor is not None else torus_score_norm
 
     if eff_so3 is None:
-        from diffdock_mlx.diffusion.so3 import pocket_so3_score_norm
+        from diffdock_mlx.diffusion import so3
 
-        so3_sn = float(np.asarray(pocket_so3_score_norm(float(rot_sigma))).reshape(-1)[0])
+        so3_sn = float(
+            np.asarray(so3.score_norm(float(rot_sigma), table="pocket")).reshape(-1)[0]
+        )
     else:
         so3_sn = float(eff_so3)
 
@@ -177,7 +179,7 @@ def prepare_all_atom_score_inputs(
 
     All bucket sizing and neighbor edge padding occur on CPU strictly outside ``mx.compile``.
     When ``so3_score_norm`` is omitted, uses the dedicated DiffDock-Pocket IGSO(3) lookup
-    table (:func:`diffdock_mlx.diffusion.so3.pocket_so3_score_norm`).
+    table (:func:`diffdock_mlx.diffusion.so3.score_norm` with ``table="pocket"``).
 
     :param lig_x: Ligand node features ``(N_lig, F_lig)``.
     :param lig_pos: Ligand 3D coordinates ``(N_lig, 3)``.
@@ -200,8 +202,9 @@ def prepare_all_atom_score_inputs(
     :param t_rot: Ignored signature-parity parameter (only ``t_tr`` is embedded).
     :param t_tor: Ignored signature-parity parameter (only ``t_tr`` is embedded).
     :param tr_sigma: Translation noise level ``sigma_tr``.
-    :param rot_sigma: Optional rotation noise level used to compute ``pocket_so3_score_norm``
-        if ``so3_score_norm`` and ``override_score_norm`` are omitted.
+    :param rot_sigma: Optional rotation noise level used to compute
+        ``so3.score_norm(..., table="pocket")`` if ``so3_score_norm`` and
+        ``override_score_norm`` are omitted.
     :param tor_sigma: Optional torsion noise level used to compute ``torus.score_norm``
         if ``torus_score_norm`` and ``override_score_norm`` are omitted.
     :param so3_score_norm: Optional precomputed Pocket IGSO(3) expected score norm.

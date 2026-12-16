@@ -107,13 +107,15 @@ def is_stripped_pt_buffer(key: str) -> bool:
 
 def is_unused_sidechain_key(key: str) -> bool:
     """
-    Return ``True`` for unused flexible-sidechain tensors stripped on rigid conversion.
+    Return ``True`` for unused sidechain-torsion keys stripped on rigid score conversion.
 
-    Matches the 14 learned tensors and 8 ``e3nn`` buffers belonging to the
-    flexible-sidechain branch (``sidechain_final_edge_embedding.*``,
-    ``sc_tor_bond_conv.*``, ``sc_tor_final_layer.*``, and ``final_tp_sc_tor.*``)
-    present in checkpoints trained with ``flexible_sidechains=True`` (e.g. OPIG
-    ``DD_Pocket_RL_score_model.pt``).
+    Matches learned tensors and ``e3nn`` buffers belonging to the sidechain torsion
+    head (``sidechain_final_edge_embedding.*``, ``sc_tor_bond_conv.*``,
+    ``sc_tor_final_layer.*``, and ``final_tp_sc_tor.*``) that upstream all-atom
+    pocket score checkpoints (e.g. OPIG ``DD_Pocket_RL_score_model.pt``) may still
+    carry even when configured for rigid inference (``flexible_sidechains=False``,
+    ``sidechain_loss_weight=0``; score configs with ``flexible_sidechains=True``
+    are rejected by ``_validate_supported_config``).
 
     :param key: Raw parameter or buffer key from a PyTorch ``state_dict``.
     :return: ``True`` if ``key`` belongs to the unused sidechain torsion branch.
@@ -454,7 +456,12 @@ def _validate_supported_config(params: Mapping[str, Any], role: str) -> None:
 
 
 def sha256_file(path: Path) -> str:
-    """Compute hex SHA-256 digest of ``path`` in 1 MiB chunks."""
+    """
+    Compute the hex SHA-256 digest of ``path`` in 1 MiB chunks.
+
+    :param path: File path to hash.
+    :return: Lowercase hexadecimal SHA-256 digest string.
+    """
     h = hashlib.sha256()
     with path.open("rb") as f:
         for chunk in iter(lambda: f.read(1 << 20), b""):
@@ -849,12 +856,9 @@ __all__ = [
     "convert_single_checkpoint",
     "convert_workdir",
     "detect_model_role",
-    "extract_state_dict",
-    "is_stripped_pt_buffer",
     "is_unused_sidechain_key",
     "main",
     "pt_key_to_mlx_key",
-    "remap_state_dict",
     "sanitize_yaml_data",
     "sha256_file",
 ]

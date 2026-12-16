@@ -1,9 +1,9 @@
 """DiffDock v1.1 & DiffDock-Pocket all-atom SE(3)-equivariant confidence model.
 
 Pure-MLX port of:
-- ``.ref/DiffDock/models/old_aa_model.py:AAOldModel`` (blind DiffDock-L ``v1.1.3``,
+- Upstream ``DiffDock`` ``models/old_aa_model.py:AAOldModel`` (blind DiffDock-L ``v1.1.3``,
   ``sh_lmax=2``, ``427`` tensors, 2-class logit output)
-- ``.ref/DiffDock-Pocket/models/all_atom_score_model.py:TensorProductScoreModel``
+- Upstream ``DiffDock-Pocket`` ``models/all_atom_score_model.py:TensorProductScoreModel``
   (``confidence_mode=True``, ``sh_lmax=1``, ``FasterTensorProduct``,
   ``skip_bn_if_empty=True``, ``flexible_sidechains=True`` zero-padded rigid readout,
   ``427`` tensors, scalar binary logit output)
@@ -367,6 +367,7 @@ class DiffDockConfidenceModel(_AllAtomBackboneMixin, _CompiledModelMixin, nn.Mod
         :param skip_bn_if_empty: Optional override for zero-edge BN skipping in conv layers;
             defaults to ``faster`` (``False`` for blind, ``True`` for DiffDock-Pocket).
         :param use_custom_kernel: Enable custom Metal tensor-product kernels in ``e3nn-mlx``.
+        :raises ValueError: If ``num_conv_layers < 1``.
         """
         super().__init__()
         if int(num_conv_layers) < 1:

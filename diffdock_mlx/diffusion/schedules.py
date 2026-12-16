@@ -32,7 +32,16 @@ def t_to_sigma_individual(
     sigma_min: float,
     sigma_max: float,
 ) -> float | np.ndarray:
-    """Map diffusion time ``t in [0, 1]`` to noise scale ``sigma(t)``."""
+    """
+    Map diffusion time ``t in [0, 1]`` to noise scale ``sigma(t)``.
+
+    :param t: Diffusion time(s) in ``[0, 1]``.
+    :param schedule_type: Schedule family (``"exponential"`` or ``"expbeta"``).
+    :param sigma_min: Minimum noise scale at ``t = 0``.
+    :param sigma_max: Maximum noise scale at ``t = 1``.
+    :return: Noise scale(s) ``sigma(t)`` matching the scalar/array shape of ``t``.
+    :raises ValueError: If ``schedule_type`` is not supported.
+    """
     if schedule_type in ("exponential", "expbeta"):
         return (sigma_min ** (1.0 - t)) * (sigma_max ** t)
     raise ValueError(f"Unsupported schedule_type: {schedule_type!r}")
@@ -56,11 +65,21 @@ def t_to_sigma(
     t_tor: float | np.ndarray | None = None,
     args: Any = None,
 ) -> tuple[float | np.ndarray, float | np.ndarray, float | np.ndarray]:
-    """Compute ``(tr_sigma, rot_sigma, tor_sigma)`` from diffusion timesteps.
+    """
+    Compute ``(tr_sigma, rot_sigma, tor_sigma)`` from diffusion timesteps.
 
     Supports both:
     - Upstream 4-arg form: ``t_to_sigma(t_tr, t_rot, t_tor, model_cfg)``
     - Shared-timestep 2-arg form: ``t_to_sigma(t_cur, model_cfg)``
+
+    :param t_tr: Translation diffusion time in ``[0, 1]`` (or shared time in 2-arg form).
+    :param t_rot: Rotation diffusion time in ``[0, 1]``, or ``ModelConfig``/mapping in
+        2-arg form.
+    :param t_tor: Torsion diffusion time in ``[0, 1]`` (defaults to ``t_tr`` in 2-arg form).
+    :param args: :class:`~diffdock_mlx.config.ModelConfig` or mapping supplying
+        ``{tr,rot,tor}_sigma_{min,max}`` bounds.
+    :return: Tuple ``(tr_sigma, rot_sigma, tor_sigma)`` of noise scales.
+    :raises ValueError: If no config/mapping object with sigma bounds is supplied.
     """
     if args is None and t_tor is None and t_rot is not None and _is_config_like(t_rot):
         args = t_rot

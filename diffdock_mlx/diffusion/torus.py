@@ -52,7 +52,16 @@ _TORUS_SCORE_NORM_FILENAME = "torus_score_norm_v1.npy"
 
 @dataclass(frozen=True)
 class TorusTables:
-    """Precomputed wrapped-normal lookup tables on ``S^1`` (float64)."""
+    """
+    Precomputed wrapped-normal lookup tables on ``S^1`` (float64).
+
+    :ivar p_table: Unnormalized wrapped-normal density grid of shape
+        ``(SIGMA_N + 1, X_N + 1)``, ``float64``.
+    :ivar score_table: Non-negative score magnitude grid ``|d/dx log p(x, sigma)|``
+        of shape ``(SIGMA_N + 1, X_N + 1)``, ``float64``.
+    :ivar score_norm_table: Expected squared score ``E[score(X, sigma)^2]`` of shape
+        ``(SIGMA_N + 1,)``, ``float64``.
+    """
 
     p_table: np.ndarray  # (SIGMA_N + 1, X_N + 1) float64
     score_table: np.ndarray  # (SIGMA_N + 1, X_N + 1) float64
@@ -103,7 +112,8 @@ def _sigma_to_index(sigma: float | np.ndarray) -> np.ndarray | int:
 
 
 def set_score_norm_override(values: TorusScoreNormOverride) -> None:
-    """Inject (or clear with ``None``) an explicit ``score_norm_`` override for parity tests.
+    """
+    Inject (or clear with ``None``) an explicit ``score_norm_`` override for parity tests.
 
     Accepts:
     - ``None``: clear override and revert to deterministic quadrature table.
@@ -112,6 +122,11 @@ def set_score_norm_override(values: TorusScoreNormOverride) -> None:
     - ``Mapping[float, float]`` or ``(sigmas, values)`` tuple: override specific sigma
       entries (indexed via ``_sigma_to_index``) while falling back to the cached table
       elsewhere.
+
+    :param values: Override specification (``None``, scalar float, length-``SIGMA_N + 1``
+        array, ``Mapping[float, float]``, or ``(sigmas, values)`` tuple).
+    :raises ValueError: If an array override does not have shape ``()`` or
+        ``(SIGMA_N + 1,)``, or if ``sigmas`` and ``values`` lengths differ.
     """
     global _SCORE_NORM_OVERRIDE
     if values is None:
@@ -146,7 +161,12 @@ def set_score_norm_override(values: TorusScoreNormOverride) -> None:
 
 @contextmanager
 def override_score_norm(values: TorusScoreNormOverride) -> Iterator[None]:
-    """Temporarily override ``torus.score_norm`` (e.g. from ``score_model_golden.npz``)."""
+    """
+    Temporarily override ``torus.score_norm`` (e.g. from ``score_model_golden.npz``).
+
+    :param values: Override specification accepted by :func:`set_score_norm_override`.
+    :return: Context manager restoring the previous override state on exit.
+    """
     global _SCORE_NORM_OVERRIDE
     prev = _SCORE_NORM_OVERRIDE
     set_score_norm_override(values)
@@ -380,7 +400,17 @@ def score_norm(
     *,
     cache_dir: Path | str | None = None,
 ) -> np.ndarray | mx.array:
-    """Look up expected squared torus score ``E[score(X, sigma)^2]``."""
+    """
+    Look up expected squared torus score ``E[score(X, sigma)^2]``.
+
+    Uses the lightweight 40 KB ``torus_score_norm_v1.npy`` fast-path cache (or any active
+    :func:`override_score_norm` override) without loading the full density/score grid.
+
+    :param sigma: Scalar or array of finite wrapped-normal noise scales.
+    :param cache_dir: Optional lookup-table cache directory.
+    :return: Expected squared score(s) as ``float64`` NumPy array or ``float32`` ``mx.array``.
+    :raises ValueError: If ``sigma`` contains ``NaN`` or ``±Inf``.
+    """
     mx_mod = sys.modules.get("mlx.core")
     is_mlx = mx_mod is not None and isinstance(sigma, mx_mod.array)
     sig_np = np.asarray(sigma, dtype=np.float64)
@@ -422,7 +452,7 @@ def modify_conformer_torsion_angles(
     """
     Apply sequential Rodrigues torsion updates on mobile subgraphs ``mask_rotate``.
 
-    Matches ``.ref/DiffDock/utils/torsion.py:48-72`` verbatim (inwards convention:
+    Matches upstream ``gcorso/DiffDock`` ``utils/torsion.py`` verbatim (inwards convention:
     axis vector ``pos[u] - pos[v]``, rotating atoms where ``mask_rotate[idx]`` is True
     around pivot ``pos[v]``). Cleanly returns a copy of ``pos`` when ``num_rot_bonds == 0``.
 
@@ -518,7 +548,14 @@ def rigid_transform_Kabsch_3D(
 
 
 def align_conformer_kabsch(mobile_pos: np.ndarray, ref_pos: np.ndarray) -> np.ndarray:
-    """Align ``mobile_pos`` onto ``ref_pos`` via proper SO(3) Kabsch alignment."""
+    """
+    Align ``mobile_pos`` onto ``ref_pos`` via proper SO(3) Kabsch alignment.
+
+    :param mobile_pos: Mobile atom coordinates of shape ``(N, 3)``.
+    :param ref_pos: Reference atom coordinates of shape ``(N, 3)``.
+    :return: Kabsch-aligned coordinates of shape ``(N, 3)`` as ``float32``.
+    :raises ValueError: If ``mobile_pos`` and ``ref_pos`` are not matching ``(N, 3)`` arrays.
+    """
     a = np.asarray(mobile_pos, dtype=np.float64)
     rot, trans = rigid_transform_Kabsch_3D(a, ref_pos)
     return (a @ rot.T + trans).astype(np.float32)
@@ -532,10 +569,20 @@ def modify_conformer_coordinates(
     rotatable_edges: np.ndarray | None = None,
     mask_rotate: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Apply full SE(3) x T^m conformer update (translation, SO(3) rotation, Kabsch torsion).
+    """
+    Apply full ``SE(3) x T^m`` conformer update (translation, SO(3) rotation, Kabsch torsion).
 
     Cleanly skips torsion updates and Kabsch alignment when ``torsion_updates`` is ``None``
     or empty (rigid ligands with ``num_rot_bonds == 0``).
+
+    :param pos: Input ligand coordinates of shape ``(N, 3)``.
+    :param tr_update: Translation update vector of shape ``(3,)``.
+    :param rot_update: Axis-angle SO(3) rotation update vector of shape ``(3,)`` in radians.
+    :param torsion_updates: Optional torsion angle deltas of shape ``(K,)`` in radians.
+    :param rotatable_edges: Optional rotatable bond atom-index pairs of shape ``(K, 2)``.
+    :param mask_rotate: Optional boolean mobile-subgraph masks of shape ``(K, N)``.
+    :return: Updated conformer coordinates of shape ``(N, 3)`` as ``float32``.
+    :raises ValueError: If torsion arrays have incompatible shapes or invalid mask orientation.
     """
     rigid_new_pos = apply_so3_rotation(pos, rot_update, tr_vec=tr_update)
 
@@ -558,12 +605,6 @@ def modify_conformer_coordinates(
 
 
 __all__ = [
-    "N_TERMS",
-    "SIGMA_MAX",
-    "SIGMA_MIN",
-    "SIGMA_N",
-    "X_MIN",
-    "X_N",
     "TorusScoreNormOverride",
     "TorusTables",
     "align_conformer_kabsch",

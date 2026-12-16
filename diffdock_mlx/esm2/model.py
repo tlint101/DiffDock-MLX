@@ -450,12 +450,14 @@ class ESM2Model(nn.Module):
         has_padding: bool | None = None,
     ) -> mx.array:
         """
-        Run the 33-layer ESM-2 encoder and final LayerNorm.
+        Run the ESM-2 Transformer encoder stack (``config.num_hidden_layers`` layers)
+        and final LayerNorm.
 
         :param tokens: Int32 token IDs of shape ``(B, T)`` with ``<cls>`` / ``<eos>``
-            framing and optional ``<pad>`` (ID ``1``) right-padding.
+            framing and optional ``<pad>`` (``config.pad_token_id``, default ``1``) right-padding.
         :param has_padding: Optional hint indicating whether ``tokens`` contains any
-            ``<pad>`` tokens. When ``False``, skips constructing an additive SDPA attention mask.
+            ``<pad>`` tokens. When ``False``, skips zeroing ``<pad>`` embeddings and
+            constructing an additive SDPA attention mask.
         :return: Float32 hidden states after ``emb_layer_norm_after`` with shape
             ``(B, T, hidden_size)``.
         :raises ValueError: If ``tokens`` is not a 2D ``(B, T)`` array.
@@ -509,7 +511,8 @@ class ESM2Model(nn.Module):
         tokenizer: ESM2Tokenizer | None = None,
     ) -> mx.array:
         """
-        Compute per-residue layer-33 embeddings ``(L, hidden_size)`` for one chain.
+        Compute final-layer per-residue embeddings ``(L, hidden_size)`` for one chain
+        (layer 33 for ``esm2_t33_650M_UR50D``).
 
         :param sequence: Amino acid sequence for a single protein chain.
         :param tokenizer: Optional tokenizer override (defaults to ``self.tokenizer``).
@@ -620,9 +623,9 @@ class ESM2Model(nn.Module):
         :raises TypeError: If the loaded safetensors file is not a tensor dictionary.
         """
         from diffdock_mlx.nn.weights import (
-            _is_esm2_model_dir,
-            _is_offline_mode,
-            _repo_id_slug,
+            is_esm2_model_dir,
+            is_offline_mode,
+            repo_id_slug,
             resolve_esm2_model_dir,
         )
 
@@ -641,17 +644,17 @@ class ESM2Model(nn.Module):
         else:
             target_dir = resolve_esm2_model_dir()
             if normalized_model_id != DEFAULT_ESM2_MODEL_ID:
-                target_dir = target_dir / _repo_id_slug(normalized_model_id)
+                target_dir = target_dir / repo_id_slug(normalized_model_id)
             if normalized_revision is not None:
-                target_dir = target_dir / f"rev__{_repo_id_slug(normalized_revision)}"
+                target_dir = target_dir / f"rev__{repo_id_slug(normalized_revision)}"
 
-        if normalized_revision is None and _is_esm2_model_dir(target_dir):
+        if normalized_revision is None and is_esm2_model_dir(target_dir):
             config_path = str(target_dir / "config.json")
             vocab_path = str(target_dir / "vocab.txt")
             weights_path = str(target_dir / "model.safetensors")
         else:
             target_dir.mkdir(parents=True, exist_ok=True)
-            offline = bool(local_files_only or _is_offline_mode())
+            offline = bool(local_files_only or is_offline_mode())
             config_path = hf_hub_download(
                 repo_id=normalized_model_id,
                 filename="config.json",

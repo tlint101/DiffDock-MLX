@@ -109,20 +109,25 @@ def compute_or_load_esm2_chain_embeddings(
     max_tokens_per_batch: int = 4096,
 ) -> list[np.ndarray]:
     """
-    Return per-chain ``(L_i, 1280)`` float32 ESM-2 embeddings in exact passed chain order.
+    Return per-chain ``(L_i, D)`` float32 ESM-2 embeddings in exact passed chain order.
 
-    Only instantiates the 650M ESM-2 model when at least one chain misses the disk cache,
-    deduplicates identical missed chains within the same call, and immediately releases
-    weights (``del esm_model; gc.collect(); mx.clear_cache()``) after atomic caching.
+    Only instantiates the ESM-2 model when at least one non-empty chain misses the disk
+    cache, deduplicates identical missed chains within the same call, and immediately
+    releases weights (``del esm_model; gc.collect()``, plus ``mx.clear_cache()`` if
+    ``mlx.core`` is loaded) after atomic caching. Empty chain strings return
+    ``(0, 1280)`` arrays without touching disk or loading the model.
 
     :param chains: Protein chain amino acid sequences in PDB file reading order.
     :param cache_dir: Directory for per-chain ``.safetensors`` cache files. Defaults to
         ``~/.cache/diffdock-mlx/esm2``.
-    :param model_id: Hugging Face model identifier (default ``facebook/esm2_t33_650M_UR50D``).
-    :param model_dir: Optional local directory for ESM-2 model weights (defaults to
-        ``./models/esm2`` or ``<DIFFDOCK_MLX_DOWNLOAD_DIR>/esm2``).
+    :param model_id: Hugging Face model identifier (default ``facebook/esm2_t33_650M_UR50D``,
+        hidden size ``D = 1280``).
+    :param model_dir: Optional local directory for ESM-2 model weights. When ``None``,
+        resolves via :func:`diffdock_mlx.nn.weights.resolve_esm2_model_dir`
+        (``./models/esm2`` or ``<DIFFDOCK_MLX_DOWNLOAD_DIR>/esm2``, with non-default
+        ``model_id`` values isolated under a slug subdirectory).
     :param max_tokens_per_batch: Token budget for batching cache-miss chains together.
-    :return: List of contiguous ``(L_i, 1280)`` float32 NumPy arrays in input chain order.
+    :return: List of contiguous ``(L_i, D)`` float32 NumPy arrays in input chain order.
     """
     if not chains:
         return []
@@ -192,11 +197,15 @@ def compute_or_load_esm2_embeddings(
     :param chains: Protein chain amino acid sequences in PDB file reading order.
     :param cache_dir: Directory for per-chain ``.safetensors`` cache files. Defaults to
         ``~/.cache/diffdock-mlx/esm2``.
-    :param model_id: Hugging Face model identifier (default ``facebook/esm2_t33_650M_UR50D``).
-    :param model_dir: Optional local directory for ESM-2 model weights (defaults to
-        ``./models/esm2`` or ``<DIFFDOCK_MLX_DOWNLOAD_DIR>/esm2``).
+    :param model_id: Hugging Face model identifier (default ``facebook/esm2_t33_650M_UR50D``,
+        hidden size ``D = 1280``).
+    :param model_dir: Optional local directory for ESM-2 model weights. When ``None``,
+        resolves via :func:`diffdock_mlx.nn.weights.resolve_esm2_model_dir`
+        (``./models/esm2`` or ``<DIFFDOCK_MLX_DOWNLOAD_DIR>/esm2``, with non-default
+        ``model_id`` values isolated under a slug subdirectory).
     :param max_tokens_per_batch: Token budget for batching cache-miss chains together.
-    :return: Contiguous ``np.ndarray`` of shape ``(sum(L_i), 1280)`` and dtype ``float32``.
+    :return: Contiguous ``np.ndarray`` of shape ``(sum(L_i), D)`` and dtype ``float32``
+        (returns shape ``(0, 1280)`` when ``chains`` is empty).
     """
     per_chain = compute_or_load_esm2_chain_embeddings(
         chains,

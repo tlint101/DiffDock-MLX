@@ -1,6 +1,6 @@
 """DiffDock-L coarse-grained SE(3)-equivariant score model (``old_score_model: false``).
 
-MLX port of ``.ref/DiffDock/models/cg_model.py:CGModel`` matching official
+MLX port of upstream ``DiffDock`` ``models/cg_model.py:CGModel`` matching official
 ``v1.1.3`` weights (``best_ema_inference_epoch_model.pt``) and arbitrary user-trained
 ``model_parameters.yml`` configurations.
 """
@@ -47,10 +47,10 @@ from diffdock_mlx.nn.equivariant import (
 class ReceptorEmbeddingCache:
     """Cached timestep-independent full-receptor embeddings from ``rec_emb_layers``.
 
-    Per Phase 0 verification (``.ref/inspection_notes.md``), reusing this cache is
-    bit-exact **only when** ``all_residues_kept`` is ``True`` (i.e. ``crop_beyond``
-    removed zero residues). Whenever any residue is cropped, boundary ``rec-rec``
-    edges are deleted and ``rec_emb_layers`` must run fresh on the cropped subgraph.
+    Reusing this cache is numerically exact **only when** ``all_residues_kept`` is
+    ``True`` (i.e. ``crop_beyond`` removed zero residues). Whenever any residue is
+    cropped, boundary ``rec-rec`` edges are deleted and ``rec_emb_layers`` must run
+    fresh on the cropped subgraph.
     """
 
     rec_node_attr: mx.array
@@ -600,6 +600,51 @@ class DiffDockScoreModel(_ScoreReadoutMixin, _CompiledModelMixin, nn.Module):
         embed_also_ligand: bool = True,
         use_custom_kernel: bool = True,
     ) -> None:
+        """
+        Initialize a coarse-grained ``DiffDockScoreModel``.
+
+        :param ns: Scalar hidden channel width (default ``48``).
+        :param nv: Higher-order vector/tensor channel width (default ``10``).
+        :param num_conv_layers: Number of unified ligand-receptor interaction layers
+            (must be ``>= 1``).
+        :param num_prot_emb_layers: Number of pre-interaction receptor (and ligand)
+            embedding layers.
+        :param sh_lmax: Maximum spherical harmonic degree (default ``2``).
+        :param in_lig_edge_features: Ligand covalent edge feature width (default ``4``).
+        :param sigma_embed_dim: Sinusoidal diffusion timestep embedding width (default ``64``).
+        :param distance_embed_dim: Intra-graph distance RBF width (default ``64``).
+        :param cross_distance_embed_dim: Cross-graph distance RBF width (default ``64``).
+        :param lig_max_radius: Intra-ligand RBF maximum radius in Ångströms (default ``5.0``).
+        :param rec_max_radius: Intra-receptor RBF maximum radius in Ångströms (default ``30.0``).
+        :param cross_max_distance: Cross-edge RBF maximum radius in Ångströms (default ``80.0``).
+        :param center_max_distance: Center-of-mass readout RBF maximum radius in Ångströms.
+        :param embedding_type: Timestep embedding type (``"sinusoidal"``).
+        :param embedding_scale: Sinusoidal timestep multiplier (default ``1000.0``).
+        :param lm_embedding_dim: Language-model residue embedding width (default ``1280``).
+        :param no_torsion: Disable the rotatable-bond torsion readout head when ``True``.
+        :param scale_by_sigma: Scale translation, rotation, and torsion outputs by noise norms.
+        :param norm_by_sigma: Reserved upstream flag (signature compat; must be ``False``).
+        :param use_second_order_repr: Include ``l = 2`` node irreps when ``True``.
+        :param batch_norm: Enable ``EquivariantBatchNorm`` in conv layers (default ``True``).
+        :param dynamic_max_cross: Reserved upstream flag for dynamic cross-cutoff graphs.
+        :param dropout: Dropout probability inside edge, conv, and final readout MLPs.
+        :param smooth_edges: Unsupported upstream flag (raises ``NotImplementedError`` if ``True``).
+        :param odd_parity: Include odd-parity terms in the final center-of-mass readout.
+        :param separate_noise_schedule: Unsupported upstream flag (raises ``NotImplementedError``
+            when ``True``).
+        :param asyncronous_noise_schedule: Reserved upstream flag (must be ``False`` in
+            ``from_config``).
+        :param fixed_center_conv: Concatenate center-to-atom scalars into ``center_edge_embedding``.
+        :param no_aminoacid_identities: Zero out receptor residue inputs when ``True``.
+        :param differentiate_convolutions: Use per-edge-group weight MLPs in ``conv_layers``.
+        :param tp_weights_layers: Number of linear layers in each conv ``fc`` weight MLP.
+        :param reduce_pseudoscalars: Use ``nv`` instead of ``ns`` for ``0o`` pseudoscalar irreps.
+        :param embed_also_ligand: Run a parallel ``lig_emb_layers`` stack matching
+            ``num_prot_emb_layers``.
+        :param use_custom_kernel: Enable custom Metal tensor-product kernels in ``e3nn-mlx``.
+        :raises NotImplementedError: If ``smooth_edges`` or ``separate_noise_schedule`` is ``True``.
+        :raises ValueError: If ``num_conv_layers < 1``.
+        """
         super().__init__()
         if smooth_edges:
             raise NotImplementedError("smooth_edges=True is not used by DiffDock-L v1.1")

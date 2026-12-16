@@ -121,7 +121,7 @@ class CroppedReceptor:
         ``(N_rec_orig,)``, ``bool``.
     :ivar all_residues_kept: ``True`` iff ``residues_to_keep.all()`` (exact parity gate
         determining whether precomputed full-receptor ``rec_emb_layers`` embeddings
-        may be reused bit-identically in Phase 3).
+        may be reused bit-identically during score-model forward passes).
     :ivar atom_coords: Kept heavy-atom coordinates when ``all_atoms=True``; else ``None``.
     :ivar atom_features: Kept heavy-atom features when ``all_atoms=True``; else ``None``.
     :ivar atom_to_res_index: Relabeled atom->residue map when ``all_atoms=True``; else ``None``.
@@ -143,10 +143,29 @@ class CroppedReceptor:
 
 @dataclass
 class ScoreStepGraph:
-    """Eagerly constructed heterogeneous graph for one ``CGModel`` diffusion step.
+    """
+    Eagerly constructed heterogeneous graph for one ``CGModel`` diffusion step.
 
     All ``edge_index`` arrays use upstream DiffDock ``(2, E)`` convention
     ``[receiver, sender]`` where messages flow ``edge_index[1] -> edge_index[0]``.
+
+    :ivar lig_pos: Ligand heavy-atom coordinates, shape ``(N_lig, 3)``, ``float32``.
+    :ivar rec_pos: Active receptor C-alpha coordinates, shape ``(N_rec, 3)``, ``float32``.
+    :ivar rec_residue_features: Categorical residue indices, shape ``(N_rec, 1)``, ``int64``.
+    :ivar residues_to_keep: Boolean mask over original receptor residues, shape
+        ``(N_rec_orig,)``, ``bool``.
+    :ivar all_residues_kept: ``True`` iff all residues in the input receptor were kept.
+    :ivar lig_edge_index: Covalent + dynamic ligand radius edges, shape ``(2, E_lig)``, ``int64``.
+    :ivar lig_edge_attr: Ligand edge bond features (zero-padded for radius edges),
+        shape ``(E_lig, 4)``, ``float32``.
+    :ivar rec_edge_index: Intra-receptor C-alpha edges, shape ``(2, E_rec)``, ``int64``.
+    :ivar lr_edge_index: Dynamic ligand-receptor cross edges ``[lig, rec]``,
+        shape ``(2, E_lr)``, ``int64``.
+    :ivar tor_bonds: Directed rotatable ligand bond endpoints, shape ``(2, N_tor)``, ``int64``.
+    :ivar tor_bond_pos: Rotatable bond midpoint coordinates, shape ``(N_tor, 3)``, ``float32``.
+    :ivar tor_edge_index: Ligand atom neighbors around each rotatable bond midpoint
+        ``[bond_idx, lig_atom_idx]``, shape ``(2, E_tor)``, ``int64``.
+    :ivar cross_cutoff: Effective ``lr`` cross-edge cutoff radius in Ångströms.
     """
 
     lig_pos: np.ndarray
@@ -166,12 +185,31 @@ class ScoreStepGraph:
 
 @dataclass
 class ConfidenceGraph:
-    """Eagerly constructed all-atom heterogeneous graph for ``AAOldModel`` confidence scoring.
+    """
+    Eagerly constructed all-atom heterogeneous graph for ``AAOldModel`` confidence scoring.
 
     All ``edge_index`` arrays use upstream DiffDock ``(2, E)`` convention
     ``[receiver, sender]`` where messages flow ``edge_index[1] -> edge_index[0]``.
     Reversed edge types (``al``, ``rl``, ``ra``) are obtained by flipping ``la``, ``lr``,
     and ``ar`` (with **un-negated** spherical harmonics matching ``models/old_aa_model.py``).
+
+    :ivar lig_pos: Ligand heavy-atom coordinates, shape ``(N_lig, 3)``, ``float32``.
+    :ivar rec_pos: Active receptor C-alpha coordinates, shape ``(N_rec, 3)``, ``float32``.
+    :ivar rec_residue_features: Categorical residue indices, shape ``(N_rec, 1)``, ``int64``.
+    :ivar atom_pos: Receptor heavy-atom coordinates, shape ``(N_atom, 3)``, ``float32``.
+    :ivar atom_features: Categorical receptor atom features, shape ``(N_atom, 4)``, ``int64``.
+    :ivar residues_to_keep: Boolean mask over original receptor residues, shape
+        ``(N_rec_orig,)``, ``bool``.
+    :ivar all_residues_kept: ``True`` iff all residues in the input receptor were kept.
+    :ivar lig_edge_index: Covalent + dynamic ligand radius edges, shape ``(2, E_lig)``, ``int64``.
+    :ivar lig_edge_attr: Ligand edge bond features (zero-padded for radius edges),
+        shape ``(E_lig, 4)``, ``float32``.
+    :ivar rec_edge_index: Intra-receptor C-alpha edges, shape ``(2, E_rec)``, ``int64``.
+    :ivar atom_edge_index: Intra-receptor heavy-atom k-NN edges, shape ``(2, E_atom)``, ``int64``.
+    :ivar lr_edge_index: Ligand-receptor cross edges ``[lig, rec]``, shape ``(2, E_lr)``, ``int64``.
+    :ivar la_edge_index: Ligand-atom cross edges ``[lig, atom]``, shape ``(2, E_la)``, ``int64``.
+    :ivar ar_edge_index: Atom-to-residue edges ``[atom, rec]``, shape ``(2, N_atom)``, ``int64``.
+    :ivar cross_cutoff: Effective ``lr`` cross-edge cutoff radius in Ångströms.
     """
 
     lig_pos: np.ndarray
@@ -258,11 +296,16 @@ class AllAtomScoreStepGraph:
 
 
 def select_edge_bucket(num_edges: int) -> int:
-    """Select the smallest fixed edge bucket ``>= num_edges``.
+    """
+    Select the smallest fixed edge bucket ``>= num_edges``.
 
     Uses ``(64, 128, 256, 512, 1024, 2048, 4096, 8192)`` and falls back to the next
     multiple of ``1024`` above ``8192`` so large receptors and all-atom graphs never
     overflow.
+
+    :param num_edges: Non-negative real edge count ``E``.
+    :return: Bucket capacity ``B >= num_edges``.
+    :raises ValueError: If ``num_edges < 0``.
     """
     if num_edges < 0:
         raise ValueError(f"num_edges must be non-negative, got {num_edges}")
@@ -284,7 +327,8 @@ def pad_edges_to_bucket(
     bucket_size: int | None = None,
     as_mlx: bool = True,
 ) -> PaddedEdges:
-    """Pad dynamic edge arrays up to a fixed bucket enforcing all 5 mandatory invariants.
+    """
+    Pad dynamic edge arrays up to a fixed bucket enforcing all 5 mandatory invariants.
 
     Invariants enforced simultaneously:
     1. Padded ``edge_src = 0`` (always in-bounds for Metal gather; guards ``n_src == 0``).
@@ -295,6 +339,21 @@ def pad_edges_to_bucket(
        (prevents ``0 / 0 = NaN`` inside normalized spherical harmonics & RBF smearing).
     4. ``edge_mask`` is ``1.0`` on real edges and ``0.0`` on padded edges.
     5. Per-node degrees in ``scatter_mean`` are computed strictly from ``edge_mask``.
+
+    :param edge_src: Sender (gather source) node indices of shape ``(E,)``.
+    :param edge_dst: Receiver (scatter target) node indices of shape ``(E,)``.
+    :param n_src: Number of sender nodes ``N_src``.
+    :param n_dst: Number of receiver nodes ``N_dst``.
+    :param edge_vec: Optional edge displacement vectors of shape ``(E, 3)``.
+    :param edge_dist: Optional precomputed edge Euclidean norms of shape ``(E,)``.
+    :param edge_attr: Optional edge feature matrix of shape ``(E, F)``.
+    :param bucket_size: Optional explicit padded length ``B >= E``; defaults to
+        :func:`select_edge_bucket`.
+    :param as_mlx: Convert output arrays to ``mlx.core.array`` when ``True`` (default),
+        or keep as NumPy arrays when ``False``.
+    :return: Populated :class:`PaddedEdges` container.
+    :raises ValueError: If lengths mismatch, node counts are negative, indices are out of
+        bounds, ``bucket_size < E``, or ``edge_attr`` rows mismatch ``E``.
     """
     src_np = np.asarray(edge_src, dtype=np.int32).reshape(-1)
     dst_np = np.asarray(edge_dst, dtype=np.int32).reshape(-1)
@@ -419,7 +478,8 @@ def pad_diffdock_edges(
     bucket_size: int | None = None,
     as_mlx: bool = True,
 ) -> PaddedEdges:
-    """Convert upstream DiffDock ``edge_index = [receiver, sender]`` to ``PaddedEdges``.
+    """
+    Convert upstream DiffDock ``edge_index = [receiver, sender]`` to ``PaddedEdges``.
 
     Upstream ``TensorProductConvLayer`` / ``OldTensorProductConvLayer`` unpacks
     ``edge_src, edge_dst = edge_index``, gathers ``node_attr[edge_dst]``, computes
@@ -428,6 +488,16 @@ def pad_diffdock_edges(
     - ``PaddedEdges.edge_src`` <- ``edge_index[1]`` (sender / gather source, padded ``0``)
     - ``PaddedEdges.edge_dst`` <- ``edge_index[0]`` (receiver / scatter target, padded ``n_dst``)
     - ``PaddedEdges.edge_vec`` <- ``pos_sender[edge_index[1]] - pos_receiver[edge_index[0]]``.
+
+    :param edge_index: Upstream DiffDock edge indices ``[receiver, sender]`` of shape ``(2, E)``.
+    :param pos_receiver: Receiver node 3D coordinates of shape ``(N_dst, 3)``.
+    :param pos_sender: Sender node 3D coordinates of shape ``(N_src, 3)``.
+    :param edge_attr: Optional edge feature matrix of shape ``(E, F)``.
+    :param bucket_size: Optional explicit padded length ``B >= E``; defaults to
+        :func:`select_edge_bucket`.
+    :param as_mlx: Convert output arrays to ``mlx.core.array`` when ``True`` (default).
+    :return: Populated :class:`PaddedEdges` container.
+    :raises ValueError: If ``edge_index`` does not have shape ``(2, E)`` or edge validation fails.
     """
     rec_pos = np.asarray(pos_receiver, dtype=np.float32)
     snd_pos = np.asarray(pos_sender, dtype=np.float32)
@@ -893,9 +963,15 @@ def build_receptor_graph(
 
 
 def subgraph_relabel(edge_index: np.ndarray, node_mask: np.ndarray) -> np.ndarray:
-    """Filter edges to nodes in ``node_mask`` and relabel endpoints to ``0 .. N_kept - 1``.
+    """
+    Filter edges to nodes in ``node_mask`` and relabel endpoints to ``0 .. N_kept - 1``.
 
-    Exact NumPy equivalent of ``torch_geometric.utils.subgraph(mask, edge_index, relabel_nodes=True)[0]``.
+    Exact NumPy equivalent of
+    ``torch_geometric.utils.subgraph(mask, edge_index, relabel_nodes=True)[0]``.
+
+    :param edge_index: Input edge indices of shape ``(2, E)``.
+    :param node_mask: Boolean mask of shape ``(N_nodes,)`` selecting kept nodes.
+    :return: Relabeled edge indices of shape ``(2, E_kept)`` in ``int64``.
     """
     mask = np.asarray(node_mask, dtype=bool)
     idx = np.asarray(edge_index, dtype=np.int64)
@@ -916,15 +992,23 @@ def crop_beyond(
     *,
     all_atoms: bool = False,
 ) -> CroppedReceptor:
-    """Crop receptor residues (and optional heavy atoms) beyond ``cutoff`` Å from ligand.
+    """
+    Crop receptor residues (and optional heavy atoms) beyond ``cutoff`` Å from ligand.
 
-    Exact match to ``.ref/DiffDock/utils/utils.py:crop_beyond``: keeps every residue
-    ``r`` satisfying ``any_l ||rec_pos[r] - lig_pos[l]||^2 < cutoff^2`` in ``float32``,
-    and removes boundary edges via ``subgraph_relabel``.
+    Matches upstream ``gcorso/DiffDock`` ``utils/utils.py:crop_beyond`` verbatim: keeps
+    every residue ``r`` satisfying ``any_l ||rec_pos[r] - lig_pos[l]||^2 < cutoff^2`` in
+    ``float32``, and removes boundary edges via :func:`subgraph_relabel`.
 
-    Returns ``residues_to_keep`` and ``all_residues_kept = bool(residues_to_keep.all())``
-    so Phase 3 knows when full-receptor ``rec_emb_layers`` embeddings can be cached
-    bit-identically.
+    Sets ``all_residues_kept = bool(residues_to_keep.all())`` so callers know when
+    precomputed full-receptor ``rec_emb_layers`` embeddings can be reused bit-identically.
+
+    :param lig_pos: Ligand heavy-atom coordinates of shape ``(N_lig, 3)``.
+    :param receptor: Parsed ``ReceptorData`` instance.
+    :param receptor_graph: Static ``ReceptorGraph`` built from ``receptor``.
+    :param cutoff: Distance cutoff in Ångströms for retaining receptor residues.
+    :param all_atoms: Also crop and relabel receptor heavy-atom arrays and edges when ``True``.
+    :return: :class:`CroppedReceptor` holding retained coordinates, features, and relabeled edges.
+    :raises ValueError: If ``all_atoms=True`` and all-atom receptor/graph arrays are missing.
     """
     lig_f32 = np.asarray(lig_pos, dtype=np.float32)
     rec_f32 = np.asarray(receptor.ca_coords, dtype=np.float32)
@@ -1005,7 +1089,16 @@ def compute_cross_cutoff(
     cross_cutoff_weight: float = 3.0,
     cross_cutoff_bias: float = 20.0,
 ) -> float:
-    """Compute ligand-receptor cross-edge radius matching upstream ``CGModel``/``AAOldModel``."""
+    """
+    Compute ligand-receptor cross-edge radius matching upstream ``CGModel``/``AAOldModel``.
+
+    :param tr_sigma: Current translational noise level ``sigma_tr``.
+    :param dynamic_max_cross: Compute dynamic cutoff ``tr_sigma * weight + bias`` when ``True``.
+    :param cross_max_distance: Static fallback cutoff in Ångströms when ``dynamic_max_cross=False``.
+    :param cross_cutoff_weight: Multiplier on ``tr_sigma`` for dynamic cross cutoff.
+    :param cross_cutoff_bias: Additive offset in Ångströms for dynamic cross cutoff.
+    :return: Effective cross-edge cutoff radius in Ångströms.
+    """
     if dynamic_max_cross:
         return float(tr_sigma) * float(cross_cutoff_weight) + float(cross_cutoff_bias)
     return float(cross_max_distance)
@@ -1018,11 +1111,19 @@ def build_ligand_dynamic_edges(
     lig_max_radius: float = 5.0,
     max_lig_radius_neighbors: int = 32,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Concatenate covalent ligand edges with dynamic ``radius_graph`` edges.
+    """
+    Concatenate covalent ligand edges with dynamic ``radius_graph`` edges.
 
     Matches ``models/cg_model.py:477-482`` and ``models/old_aa_model.py:369-382``:
     covalent edges keep their 4-dim one-hot bond features; dynamic radius edges receive
     4-dim zero vectors.
+
+    :param ligand: Featurized ``LigandData`` supplying covalent edges and bond features.
+    :param lig_pos: Current ligand heavy-atom coordinates of shape ``(N_lig, 3)``.
+    :param lig_max_radius: Dynamic radius-graph cutoff in Ångströms (default ``5.0``).
+    :param max_lig_radius_neighbors: Maximum radius neighbors per ligand atom (default ``32``).
+    :return: Tuple ``(edge_index, edge_attr)`` of shapes ``(2, E_lig)`` (``int64``) and
+        ``(E_lig, 4)`` (``float32``).
     """
     radius_edges = radius_graph(
         lig_pos,
@@ -1046,9 +1147,17 @@ def build_torsion_bond_graph(
     lig_max_radius: float = 5.0,
     max_tor_neighbors: int = 32,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Build rotatable-bond center neighborhood edges matching ``CGModel.build_bond_conv_graph``.
+    """
+    Build rotatable-bond center neighborhood edges matching ``CGModel.build_bond_conv_graph``.
 
     Handles rigid ligands (``num_rot_bonds == 0``) cleanly by returning empty arrays.
+
+    :param ligand: Featurized ``LigandData`` supplying rotatable-bond masks and edge indices.
+    :param lig_pos: Current ligand heavy-atom coordinates of shape ``(N_lig, 3)``.
+    :param lig_max_radius: Radius cutoff around each rotatable-bond midpoint in Ångströms.
+    :param max_tor_neighbors: Maximum ligand atom neighbors per rotatable bond midpoint.
+    :return: Tuple ``(tor_bonds, tor_bond_pos, tor_edge_index)`` of shapes ``(2, K)``,
+        ``(K, 3)``, and ``(2, E_tor)``.
     """
     if ligand.num_rot_bonds == 0:
         return (
@@ -1233,12 +1342,29 @@ def build_score_graph(
     max_cross_neighbors: int = 10000,
     max_tor_neighbors: int = 32,
 ) -> ScoreStepGraph:
-    """Construct all eager edges for one DiffDock-L ``CGModel`` diffusion step.
+    """
+    Construct all eager edges for one DiffDock-L ``CGModel`` diffusion step.
 
     Performs dynamic diffusion cropping ``tr_sigma * 3 + crop_beyond_cutoff`` (matching
     ``utils/sampling.py:104-109``) when ``crop_beyond_cutoff is not None``, builds
     ``lig-lig`` (covalent + radius), ``lr`` cross-edges, and torsion bond neighborhood
     edges.
+
+    :param ligand: Featurized ``LigandData``.
+    :param receptor: Parsed ``ReceptorData``.
+    :param receptor_graph: Static ``ReceptorGraph`` built from ``receptor``.
+    :param lig_pos: Current ligand heavy-atom coordinates, shape ``(N_lig, 3)``.
+    :param tr_sigma: Current translational noise level ``sigma_tr``.
+    :param lig_max_radius: Radius cutoff in Ångströms for ``lig-lig`` and torsion edges.
+    :param dynamic_max_cross: Compute dynamic ``lr`` cutoff from ``tr_sigma`` when ``True``.
+    :param cross_max_distance: Static fallback ``lr`` cutoff in Ångströms.
+    :param cross_cutoff_weight: Multiplier on ``tr_sigma`` for dynamic cross/crop cutoffs.
+    :param cross_cutoff_bias: Additive offset in Ångströms for dynamic ``lr`` cross cutoff.
+    :param crop_beyond_cutoff: Optional dynamic receptor cropping bias in Ångströms, or ``None``.
+    :param max_lig_radius_neighbors: Maximum radius neighbors per ligand atom (default ``32``).
+    :param max_cross_neighbors: Maximum neighbors per ligand atom for ``lr`` search.
+    :param max_tor_neighbors: Maximum ligand atom neighbors per rotatable bond midpoint.
+    :return: Populated :class:`ScoreStepGraph` for the current diffusion step.
     """
     return ScoreStepGraph(
         **_build_step_graph_parts(
@@ -1269,7 +1395,8 @@ def build_confidence_graph(
     max_lig_radius_neighbors: int = 32,
     max_cross_neighbors: int = 10000,
 ) -> ConfidenceGraph:
-    """Construct all eager all-atom edges for ``AAOldModel`` confidence scoring.
+    """
+    Construct all eager all-atom edges for ``AAOldModel`` confidence scoring.
 
     Matches official DiffDock v1.1 ``confidence_model/model_parameters.yml`` and
     ``models/old_aa_model.py`` verbatim:
@@ -1279,6 +1406,22 @@ def build_confidence_graph(
       is ``None`` (default, matching ``confidence_model/model_parameters.yml``).
     - Also supports optional ``crop_beyond_cutoff`` (e.g., ``20.0``) if configured by a
       custom user checkpoint (cropping at ``tr_sigma * cross_cutoff_weight + crop_beyond_cutoff``).
+
+    :param ligand: Featurized ``LigandData``.
+    :param receptor: All-atom ``ReceptorData``.
+    :param receptor_graph: Static all-atom ``ReceptorGraph`` built from ``receptor``.
+    :param lig_pos: Ligand heavy-atom coordinates, shape ``(N_lig, 3)``.
+    :param lig_max_radius: Radius cutoff in Ångströms for ``lig-lig`` and ``la`` cross edges.
+    :param dynamic_max_cross: Compute dynamic ``lr`` cutoff from ``tr_sigma`` when ``True``.
+    :param cross_max_distance: Static fallback ``lr`` cutoff in Ångströms.
+    :param cross_cutoff_weight: Multiplier on ``tr_sigma`` for dynamic cross/crop cutoffs.
+    :param cross_cutoff_bias: Additive offset in Ångströms for dynamic ``lr`` cross cutoff.
+    :param tr_sigma: Translational noise level (``0.0`` for final pose confidence scoring).
+    :param crop_beyond_cutoff: Optional receptor cropping bias in Ångströms, or ``None``.
+    :param max_lig_radius_neighbors: Maximum radius neighbors per ligand atom (default ``32``).
+    :param max_cross_neighbors: Maximum neighbors per ligand atom for ``lr``/``la`` searches.
+    :return: Populated :class:`ConfidenceGraph` ready for ``DiffDockConfidenceModel``.
+    :raises ValueError: If ``receptor`` or ``receptor_graph`` lacks all-atom data.
     """
     return ConfidenceGraph(
         **_build_step_graph_parts(

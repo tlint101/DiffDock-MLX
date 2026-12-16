@@ -741,7 +741,7 @@ def dock_complex(
     overwrite one another.
 
     :param protein_pdb: Path to input rigid single- or multi-chain receptor ``.pdb`` file.
-    :param ligand_input: Ligand SMILES string or path to ``.sdf`` / ``.mol2`` / ``.pdb`` file.
+    :param ligand_input: Ligand SMILES string or path to ``.sdf`` / ``.mol2`` / ``.pdb`` / ``.pdbqt`` file.
     :param out_dir: Output directory where the multi-pose ``<complex_id>.sdf`` file is written.
     :param cfg: Optional :class:`InferenceConfig` (defaults to bundled ``default_inference_args.yaml``).
     :param complex_id: Identifier for the output filename and deterministic per-sample RNG seeding.
@@ -1185,6 +1185,8 @@ class DiffDock:
         ode: bool | None = None,
         download_dir: Path | str | None = None,
         model_dir: Path | str | None = None,
+        score_model_dir: Path | str | None = None,
+        confidence_model_dir: Path | str | None = None,
         hf_repo_id: str | None = None,
         hf_revision: str | None = None,
         esm2_cache_dir: Path | str | None = None,
@@ -1229,8 +1231,15 @@ class DiffDock:
         :param actual_steps: Reverse diffusion steps executed (``None`` resolves to ``19`` for
             ``type="blind"`` and ``20`` for ``type="pocket"``, capped to ``inference_steps``).
         :param ode: If ``True``, run probability-flow ODE sampling instead of reverse SDE.
-        :param download_dir: Directory to reuse or download MLX & ESM-2 weights (default ``./models``).
+        :param download_dir: Directory to reuse or download MLX & ESM-2 weights (default
+            ``$DIFFDOCK_MLX_DOWNLOAD_DIR`` or ``./models``).
         :param model_dir: Optional explicit local model bundle directory.
+        :param score_model_dir: Optional explicit local directory containing score
+            ``model.safetensors`` and ``model_parameters.yml`` (overrides ``model_dir`` /
+            ``download_dir``; useful for custom or RL-finetuned checkpoints).
+        :param confidence_model_dir: Optional explicit local directory containing confidence
+            ``model.safetensors`` and ``model_parameters.yml`` (overrides ``model_dir`` /
+            ``download_dir``).
         :param hf_repo_id: Optional Hugging Face Hub repository ID override.
         :param hf_revision: Optional Hugging Face Hub revision/tag/commit override.
         :param esm2_cache_dir: Optional directory for SHA-256 cached ESM-2 embeddings.
@@ -1262,6 +1271,8 @@ class DiffDock:
                 "ode": ode,
                 "download_dir": download_dir,
                 "model_dir": model_dir,
+                "score_model_dir": score_model_dir,
+                "confidence_model_dir": confidence_model_dir,
                 "hf_repo_id": hf_repo_id,
                 "hf_revision": hf_revision,
                 "esm2_cache_dir": esm2_cache_dir,
@@ -1566,7 +1577,7 @@ def run_inference(cfg: InferenceConfig) -> dict[str, list[tuple[float, Path]]]:
         )
     if cfg.ligand is None:
         raise ValueError(
-            "Must provide --ligand (SMILES or .sdf/.mol2 path) when docking a single complex."
+            "Must provide --ligand (SMILES or .sdf/.mol2/.pdb/.pdbqt path) when docking a single complex."
         )
 
     complex_id = validate_complex_name(
@@ -1717,7 +1728,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         dest="ligand",
         type=str,
         default=None,
-        help="Ligand SMILES string or path to .sdf / .mol2 / .pdb file.",
+        help="Ligand SMILES string or path to .sdf / .mol2 / .pdb / .pdbqt file.",
     )
     parser.add_argument(
         "--ligand_csv",
@@ -1847,7 +1858,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "Directory to download (or reuse) DiffDock and ESM-2 model weights "
-            "(defaults to ./models when omitted)."
+            "(defaults to $DIFFDOCK_MLX_DOWNLOAD_DIR or ./models when omitted)."
         ),
     )
     parser.add_argument(
@@ -1880,7 +1891,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--actual_steps",
         type=int,
         default=None,
-        help="Number of reverse diffusion steps executed (default: 19).",
+        help="Number of reverse diffusion steps executed (default: 19 for blind, 20 for pocket).",
     )
     parser.add_argument(
         "--sigma_schedule",

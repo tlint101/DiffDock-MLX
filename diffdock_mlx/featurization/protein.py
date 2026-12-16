@@ -31,7 +31,7 @@ from diffdock_mlx.featurization.ligand import (
 _PERIODIC_TABLE = GetPeriodicTable()
 _WATER_RESNAMES: frozenset[str] = frozenset({"HOH", "WAT", "DOD"})
 
-# Exact verbatim amino-acid maps from `.ref/DiffDock/datasets/constants.py`.
+# Verbatim amino-acid maps from upstream gcorso/DiffDock (datasets/constants.py).
 AA_SHORT_TO_LONG: dict[str, str] = {
     "C": "CYS",
     "D": "ASP",
@@ -85,7 +85,7 @@ ATOM_ORDER: dict[str, list[str]] = {
     "X": ["N", "CA", "C", "O"],
 }
 
-# Exact receptor feature tables from `.ref/DiffDock/datasets/process_mols.py:48-87`.
+# Verbatim receptor feature vocabularies from upstream gcorso/DiffDock (datasets/process_mols.py).
 POSSIBLE_AMINO_ACIDS: list[str] = [
     "ALA", "ARG", "ASN", "ASP", "CYS", "GLN", "GLU", "GLY", "HIS", "ILE",
     "LEU", "LYS", "MET", "PHE", "PRO", "SER", "THR", "TRP", "TYR", "VAL",
@@ -251,10 +251,18 @@ class ReceptorData:
 
     @property
     def num_residues(self) -> int:
+        """Return the number of polymer residues in the receptor.
+
+        :return: Residue count ``N_res``.
+        """
         return int(self.ca_coords.shape[0])
 
     @property
     def num_atoms(self) -> int:
+        """Return the number of extracted polymer heavy atoms (or ``0`` if C-alpha only).
+
+        :return: Heavy-atom count ``N_atoms``.
+        """
         if self.atom_coords is not None:
             return int(self.atom_coords.shape[0])
         if self.pdb_atom_coords is not None:
@@ -263,10 +271,18 @@ class ReceptorData:
 
     @property
     def num_hetatm(self) -> int:
+        """Return the number of extracted non-water ``HETATM`` heavy atoms.
+
+        :return: ``HETATM`` heavy-atom count ``N_hetatm``.
+        """
         return 0 if self.hetatm_coords is None else int(self.hetatm_coords.shape[0])
 
     @property
     def all_atoms(self) -> bool:
+        """Return whether heavy-atom coordinates were extracted for this receptor.
+
+        :return: ``True`` if ``atom_coords`` or ``pdb_atom_coords`` is populated.
+        """
         return self.atom_coords is not None or self.pdb_atom_coords is not None
 
 
@@ -327,10 +343,16 @@ def _extract_atom_features_for_residue(
     resname: str,
     atom_present_mask: list[bool],
 ) -> np.ndarray:
-    """Build ``(K, 4)`` int64 receptor heavy-atom features for one residue.
+    """
+    Build ``(K, 4)`` int64 receptor heavy-atom features for one residue.
 
-    Matches ``.ref/DiffDock/datasets/process_mols.py:get_moad_atom_feats`` verbatim,
-    with a clean guard for non-standard amino acids not in ``AA_SHORT_TO_LONG``.
+    Matches upstream ``gcorso/DiffDock`` ``datasets/process_mols.py:get_moad_atom_feats``
+    verbatim, with a clean guard for non-standard amino acids not in ``AA_SHORT_TO_LONG``.
+
+    :param aa1: Single-letter amino acid code mapped from the residue name.
+    :param resname: Stripped 3-letter PDB residue name.
+    :param atom_present_mask: Boolean presence flags matching ``ATOM_ORDER`` slots.
+    :return: Categorical atom feature array of shape ``(K, 4)`` in ``int64``.
     """
     atomic_num_list = ALLOWABLE_FEATURES["possible_atomic_num_list"]
     res_long = AA_SHORT_TO_LONG.get(aa1, "misc")
